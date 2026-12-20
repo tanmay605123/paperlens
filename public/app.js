@@ -1,0 +1,882 @@
+/* ==========================================================================
+   PaperLens – Frontend Logic
+   Calls only our local Express backend (/api/*). No API keys ever live here.
+   ========================================================================== */
+
+(() => {
+  "use strict";
+
+  const MAX_PAPERS = 5;
+  const MIN_PAPERS = 2;
+  const MAX_FILE_SIZE_BYTES = 1024 * 1024 * 1024; // 1 GB per file
+
+  const COMPARISON_ROWS = [
+    ["Title", "title"],
+    ["Authors and Year", "authorsAndYear"],
+    ["Research Problem", "researchProblem"],
+    ["Methodology", "methodology"],
+    ["Dataset", "dataset"],
+    ["Key Findings", "keyFindings"],
+    ["Strengths", "strengths"],
+    ["Limitations", "limitations"],
+    ["Future Work", "futureWork"],
+  ];
+
+  // Application state
+  const state = {
+    step: 1,
+    busy: false,
+    papers: [], // { id, name, source: "pdf"|"text", sizeBytes, pages, wordCount, text }
+    comparison: null,
+    reviewText: "",
+    reviewMeta: null,
+    options: {
+      length: "medium",
+      citationStyle: "APA",
+      tone: "academic",
+    },
+  };
+
+  // DOM refs
+  const el = {
+    themeToggle: document.getElementById("themeToggle"),
+    themeLabel: document.getElementById("themeLabel"),
+    brandHome: document.getElementById("brandHome"),
+    stepNav: [
+      document.getElementById("stepNav1"),
+      document.getElementById("stepNav2"),
+      document.getElementById("stepNav3"),
+    ],
+    sections: [
+      document.getElementById("step1Section"),
+      document.getElementById("step2Section"),
+      document.getElementById("step3Section"),
+    ],
+    apiKeyBanner: document.getElementById("apiKeyBanner"),
+    globalAlert: document.getElementById("globalAlert"),
+    globalAlertMessage: document.getElementById("globalAlertMessage"),
+    globalAlertClose: document.getElementById("globalAlertClose"),
+    loadingBanner: document.getElementById("loadingBanner"),
+    loadingTitle: document.getElementById("loadingTitle"),
+    loadingSubtitle: document.getElementById("loadingSubtitle"),
+
+    // Step 1
+    tabPdf: document.getElementById("tabPdf"),
+    tabPaste: document.getElementById("tabPaste"),
+    panelPdf: document.getElementById("panelPdf"),
+    panelPaste: document.getElementById("panelPaste"),
+    dropzone: document.getElementById("dropzone"),
+    fileInput: document.getElementById("fileInput"),
+    pasteTitle: document.getElementById("pasteTitle"),
+    pasteText: document.getElementById("pasteText"),
+    addPastedBtn: document.getElementById("addPastedBtn"),
+    paperCounter: document.getElementById("paperCounter"),
+    paperListWrapper: document.getElementById("paperListWrapper"),
+    paperList: document.getElementById("paperList"),
+    clearPapersBtn: document.getElementById("clearPapersBtn"),
+    compareHelper: document.getElementById("compareHelper"),
+    compareBtn: document.getElementById("compareBtn"),
+
+    // Step 2
+    backToUploadBtn: document.getElementById("backToUploadBtn"),
+    regenerateCompareBtn: document.getElementById("regenerateCompareBtn"),
+    copyCompareBtn: document.getElementById("copyCompareBtn"),
+    downloadCompareDocxBtn: document.getElementById("downloadCompareDocxBtn"),
+    downloadCompareTxtBtn: document.getElementById("downloadCompareTxtBtn"),
+    comparisonHead: document.getElementById("comparisonHead"),
+    comparisonBody: document.getElementById("comparisonBody"),
+    similaritiesText: document.getElementById("similaritiesText"),
+    researchGapText: document.getElementById("researchGapText"),
+    goToReviewBtn: document.getElementById("goToReviewBtn"),
+
+    // Step 3
+    backToCompareBtn: document.getElementById("backToCompareBtn"),
+    generateReviewBtn: document.getElementById("generateReviewBtn"),
+    generateReviewBtnText: document.getElementById("generateReviewBtnText"),
+    reviewOutputCard: document.getElementById("reviewOutputCard"),
+    reviewMeta: document.getElementById("reviewMeta"),
+    reviewProse: document.getElementById("reviewProse"),
+    regenerateReviewBtn: document.getElementById("regenerateReviewBtn"),
+    copyReviewBtn: document.getElementById("copyReviewBtn"),
+    downloadReviewDocxBtn: document.getElementById("downloadReviewDocxBtn"),
+    downloadReviewTxtBtn: document.getElementById("downloadReviewTxtBtn"),
+
+    toast: document.getElementById("toast"),
+  };
+
+  // ========================================================================
+  // Theme Handling
+  // ========================================================================
+  function syncThemeLabel() {
+    const isDark = document.documentElement.getAttribute("data-theme") === "dark";
+    el.themeLabel.textContent = isDark ? "Light" : "Dark";
+    el.themeToggle.setAttribute("aria-label", isDark ? "Switch to light mode" : "Switch to dark mode");
+  }
+
+  el.themeToggle.addEventListener("click", () => {
+    const current = document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "light";
+    const next = current === "dark" ? "light" : "dark";
+    document.documentElement.setAttribute("data-theme", next);
+    try {
+      localStorage.setItem("paperlens-theme", next);
+    } catch {}
+    syncThemeLabel();
+  });
+
+  syncThemeLabel();
+
+  // ========================================================================
+  // Notifications & Loading
+  // ========================================================================
+  let toastTimer = null;
+
+  function showToast(message) {
+    el.toast.textContent = message;
+    el.toast.hidden = false;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => {
+      el.toast.hidden = true;
+    }, 2600);
+  }
+
+  function showError(message, isWarning = false) {
+    el.globalAlert.className = isWarning ? "alert alert-warning" : "alert alert-error";
+    el.globalAlertMessage.textContent = message;
+    el.globalAlert.hidden = false;
+    el.globalAlert.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }
+
+  function clearError() {
+    el.globalAlert.hidden = true;
+    el.globalAlertMessage.textContent = "";
+  }
+
+  el.globalAlertClose.addEventListener("click", clearError);
+
+  function setLoading(isLoading, title = "Working...", subtitle = "Please wait a moment.") {
+    state.busy = isLoading;
+    el.loadingBanner.hidden = !isLoading;
+    el.loadingTitle.textContent = title;
+    el.loadingSubtitle.textContent = subtitle;
+
+    el.compareBtn.disabled = isLoading || state.papers.length < MIN_PAPERS;
+    el.regenerateCompareBtn.disabled = isLoading;
+    el.generateReviewBtn.disabled = isLoading;
+    el.regenerateReviewBtn.disabled = isLoading;
+    el.addPastedBtn.disabled = isLoading;
+  }
+
+  // ========================================================================
+  // Step Navigation
+  // ========================================================================
+  function updateStepUI() {
+    el.sections.forEach((sec, idx) => {
+      sec.hidden = idx + 1 !== state.step;
+    });
+
+    el.stepNav.forEach((btn, idx) => {
+      const num = idx + 1;
+      const isActive = num === state.step;
+      const isDone =
+        (num === 1 && state.papers.length >= MIN_PAPERS && state.comparison) ||
+        (num === 2 && Boolean(state.comparison) && state.step > 2) ||
+        (num === 3 && Boolean(state.reviewText));
+
+      const unlocked =
+        num === 1 || (num === 2 && Boolean(state.comparison)) || (num === 3 && Boolean(state.comparison));
+
+      btn.disabled = !unlocked;
+      btn.classList.toggle("is-active", isActive);
+      btn.classList.toggle("is-done", isDone);
+    });
+
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  }
+
+  function goToStep(stepNum) {
+    if (stepNum === 2 && !state.comparison) return;
+    if (stepNum === 3 && !state.comparison) return;
+    state.step = stepNum;
+    updateStepUI();
+  }
+
+  el.stepNav.forEach((btn, idx) => {
+    btn.addEventListener("click", () => goToStep(idx + 1));
+  });
+
+  el.brandHome.addEventListener("click", (e) => {
+    e.preventDefault();
+    goToStep(1);
+  });
+
+  el.backToUploadBtn.addEventListener("click", () => goToStep(1));
+  el.goToReviewBtn.addEventListener("click", () => goToStep(3));
+  el.backToCompareBtn.addEventListener("click", () => goToStep(2));
+
+  // ========================================================================
+  // Step 1: Tabs, Drag-and-Drop PDF Upload, Paste Text
+  // ========================================================================
+  function switchTab(mode) {
+    const isPdf = mode === "pdf";
+    el.tabPdf.classList.toggle("is-active", isPdf);
+    el.tabPdf.setAttribute("aria-selected", String(isPdf));
+    el.panelPdf.hidden = !isPdf;
+
+    el.tabPaste.classList.toggle("is-active", !isPdf);
+    el.tabPaste.setAttribute("aria-selected", String(!isPdf));
+    el.panelPaste.hidden = isPdf;
+  }
+
+  el.tabPdf.addEventListener("click", () => switchTab("pdf"));
+  el.tabPaste.addEventListener("click", () => switchTab("paste"));
+
+  function formatBytes(bytes) {
+    if (!bytes) return "";
+    if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+    if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+    return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  }
+
+  function makeId() {
+    return `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  }
+
+  function renderPaperList() {
+    const count = state.papers.length;
+    el.paperCounter.textContent = `${count} / ${MAX_PAPERS} papers`;
+    el.paperListWrapper.hidden = count === 0;
+    el.paperList.textContent = "";
+
+    state.papers.forEach((paper) => {
+      const li = document.createElement("li");
+      li.className = "paper-item";
+
+      const badge = document.createElement("span");
+      badge.className = `source-badge ${paper.source === "text" ? "is-text" : ""}`;
+      badge.textContent = paper.source === "pdf" ? "PDF" : "Text";
+
+      const info = document.createElement("div");
+      info.className = "paper-info";
+
+      const name = document.createElement("div");
+      name.className = "paper-name";
+      name.textContent = paper.name;
+
+      const metaParts = [];
+      if (paper.source === "pdf" && paper.sizeBytes) metaParts.push(formatBytes(paper.sizeBytes));
+      if (paper.pages) metaParts.push(`${paper.pages} page${paper.pages === 1 ? "" : "s"}`);
+      if (paper.wordCount) metaParts.push(`${paper.wordCount.toLocaleString()} words`);
+
+      const meta = document.createElement("div");
+      meta.className = "paper-meta";
+      meta.textContent = metaParts.join(" • ");
+
+      info.append(name, meta);
+
+      const removeBtn = document.createElement("button");
+      removeBtn.type = "button";
+      removeBtn.className = "remove-btn";
+      removeBtn.setAttribute("aria-label", `Remove ${paper.name}`);
+      removeBtn.textContent = "×";
+      removeBtn.addEventListener("click", () => {
+        state.papers = state.papers.filter((p) => p.id !== paper.id);
+        renderPaperList();
+      });
+
+      li.append(badge, info, removeBtn);
+      el.paperList.appendChild(li);
+    });
+
+    const canCompare = count >= MIN_PAPERS && count <= MAX_PAPERS && !state.busy;
+    el.compareBtn.disabled = !canCompare;
+
+    if (count === 0) {
+      el.compareHelper.textContent = "Add at least 2 papers to start comparing.";
+      el.compareBtn.querySelector("span").textContent = "Compare Papers";
+    } else if (count === 1) {
+      el.compareHelper.textContent = "Add 1 more paper to compare side by side.";
+      el.compareBtn.querySelector("span").textContent = "Compare Papers";
+    } else {
+      el.compareHelper.textContent = `${count} papers ready for side-by-side comparison.`;
+      el.compareBtn.querySelector("span").textContent = `Compare ${count} Papers`;
+    }
+  }
+
+  el.clearPapersBtn.addEventListener("click", () => {
+    state.papers = [];
+    clearError();
+    renderPaperList();
+  });
+
+  async function handlePdfFiles(fileList) {
+    clearError();
+    const incoming = Array.from(fileList || []);
+    if (incoming.length === 0) return;
+
+    const remainingSlots = MAX_PAPERS - state.papers.length;
+    if (remainingSlots <= 0) {
+      showError(`You already have ${MAX_PAPERS} papers added. Remove one before uploading another.`);
+      return;
+    }
+
+    const validFiles = [];
+    const clientErrors = [];
+
+    for (const file of incoming) {
+      const isPdf = file.type === "application/pdf" || /\.pdf$/i.test(file.name);
+      if (!isPdf) {
+        clientErrors.push(`"${file.name}" is not a PDF file.`);
+        continue;
+      }
+      if (file.size > MAX_FILE_SIZE_BYTES) {
+        clientErrors.push(`"${file.name}" is larger than 1 GB (${formatBytes(file.size)}).`);
+        continue;
+      }
+      if (validFiles.length >= remainingSlots) {
+        clientErrors.push(`Limit of ${MAX_PAPERS} papers reached; "${file.name}" was skipped.`);
+        continue;
+      }
+      validFiles.push(file);
+    }
+
+    if (validFiles.length === 0) {
+      showError(clientErrors.join(" "));
+      return;
+    }
+
+    const formData = new FormData();
+    validFiles.forEach((f) => formData.append("files", f));
+
+    setLoading(
+      true,
+      `Reading ${validFiles.length} PDF${validFiles.length === 1 ? "" : "s"}...`,
+      "Extracting selectable text on the server."
+    );
+
+    try {
+      const response = await fetch("/api/extract-pdfs", {
+        method: "POST",
+        body: formData,
+      });
+
+      const data = await safeReadJson(response);
+      if (!response.ok) {
+        throw new Error(data?.error || "Could not read the uploaded PDF file(s).");
+      }
+
+      const added = Array.isArray(data?.papers) ? data.papers : [];
+      added.forEach((p) => {
+        state.papers.push({
+          id: makeId(),
+          name: p.name,
+          source: "pdf",
+          sizeBytes: p.sizeBytes,
+          pages: p.pages,
+          wordCount: p.wordCount,
+          text: p.text,
+        });
+      });
+
+      renderPaperList();
+
+      const allWarnings = [...clientErrors, ...(Array.isArray(data?.warnings) ? data.warnings : [])];
+      if (allWarnings.length > 0) {
+        showError(allWarnings.join(" "), true);
+      } else if (added.length > 0) {
+        showToast(`Added ${added.length} PDF${added.length === 1 ? "" : "s"}`);
+      }
+    } catch (err) {
+      showError(err.message || "Failed to extract text from PDF.");
+    } finally {
+      el.fileInput.value = "";
+      setLoading(false);
+      renderPaperList();
+    }
+  }
+
+  // Dropzone events
+  el.dropzone.addEventListener("click", () => el.fileInput.click());
+  el.dropzone.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      el.fileInput.click();
+    }
+  });
+  el.fileInput.addEventListener("change", (e) => handlePdfFiles(e.target.files));
+
+  ["dragenter", "dragover"].forEach((evt) => {
+    el.dropzone.addEventListener(evt, (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      el.dropzone.classList.add("is-dragover");
+    });
+  });
+
+  ["dragleave", "drop"].forEach((evt) => {
+    el.dropzone.addEventListener(evt, (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      el.dropzone.classList.remove("is-dragover");
+    });
+  });
+
+  el.dropzone.addEventListener("drop", (e) => {
+    if (e.dataTransfer?.files?.length) {
+      handlePdfFiles(e.dataTransfer.files);
+    }
+  });
+
+  // Add Pasted Paper
+  el.addPastedBtn.addEventListener("click", () => {
+    clearError();
+    if (state.papers.length >= MAX_PAPERS) {
+      showError(`You can compare up to ${MAX_PAPERS} papers at a time. Remove one first.`);
+      return;
+    }
+
+    const text = el.pasteText.value.trim();
+    if (text.replace(/\s+/g, "").length < 30) {
+      showError("Please paste at least a short abstract (30+ characters) before adding.");
+      el.pasteText.focus();
+      return;
+    }
+
+    const customTitle = el.pasteTitle.value.trim();
+    const fallbackName = `Pasted Paper ${state.papers.length + 1}`;
+    const wordCount = text.split(/\s+/).filter(Boolean).length;
+
+    state.papers.push({
+      id: makeId(),
+      name: customTitle || fallbackName,
+      source: "text",
+      sizeBytes: 0,
+      pages: 0,
+      wordCount,
+      text,
+    });
+
+    el.pasteTitle.value = "";
+    el.pasteText.value = "";
+    renderPaperList();
+    showToast("Paper added");
+  });
+
+  // ========================================================================
+  // Step 2: Compare Papers API & Rendering
+  // ========================================================================
+  async function runComparison() {
+    clearError();
+    if (state.papers.length < MIN_PAPERS || state.papers.length > MAX_PAPERS) {
+      showError(`Please add between ${MIN_PAPERS} and ${MAX_PAPERS} papers to compare.`);
+      return;
+    }
+
+    setLoading(
+      true,
+      `Comparing ${state.papers.length} papers side by side...`,
+      "Extracting structured insights strictly from your text (takes 20–30 seconds)."
+    );
+
+    try {
+      const response = await fetch("/api/compare", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          papers: state.papers.map((p) => ({ name: p.name, text: p.text })),
+        }),
+      });
+
+      const data = await safeReadJson(response);
+      if (!response.ok) {
+        throw new Error(data?.error || "Failed to compare papers. Please try again.");
+      }
+
+      state.comparison = data.comparison;
+      renderComparison(data.comparison);
+      state.step = 2;
+      updateStepUI();
+    } catch (err) {
+      showError(err.message || "An error occurred while comparing papers.");
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  function renderComparison(comparison) {
+    const papers = Array.isArray(comparison?.papers) ? comparison.papers : [];
+
+    // Table header
+    el.comparisonHead.textContent = "";
+    const headRow = document.createElement("tr");
+    const cornerTh = document.createElement("th");
+    cornerTh.className = "col-label";
+    cornerTh.scope = "col";
+    cornerTh.textContent = "Dimension";
+    headRow.appendChild(cornerTh);
+
+    papers.forEach((paper, idx) => {
+      const th = document.createElement("th");
+      th.scope = "col";
+      th.textContent = paper.label || `Paper ${idx + 1}`;
+      headRow.appendChild(th);
+    });
+    el.comparisonHead.appendChild(headRow);
+
+    // Table body (exact 9 rows)
+    el.comparisonBody.textContent = "";
+    COMPARISON_ROWS.forEach(([rowLabel, key]) => {
+      const tr = document.createElement("tr");
+      const labelTh = document.createElement("th");
+      labelTh.className = "row-label";
+      labelTh.scope = "row";
+      labelTh.textContent = rowLabel;
+      tr.appendChild(labelTh);
+
+      papers.forEach((paper) => {
+        const td = document.createElement("td");
+        const val = String(paper?.[key] || "Not mentioned").trim();
+        td.textContent = val;
+        if (/^not mentioned\.?$/i.test(val)) {
+          td.classList.add("is-missing");
+        }
+        tr.appendChild(td);
+      });
+
+      el.comparisonBody.appendChild(tr);
+    });
+
+    el.similaritiesText.textContent = String(comparison?.similaritiesAndDifferences || "Not mentioned");
+    el.researchGapText.textContent = String(comparison?.researchGap || "Not mentioned");
+  }
+
+  function formatComparisonAsPlainText(comparison) {
+    const papers = Array.isArray(comparison?.papers) ? comparison.papers : [];
+    const lines = ["PAPERLENS — RESEARCH PAPER COMPARISON", "=".repeat(42), ""];
+
+    papers.forEach((p, idx) => {
+      lines.push(`[${p.label || `Paper ${idx + 1}`}]`);
+      COMPARISON_ROWS.forEach(([label, key]) => {
+        lines.push(`  ${label}: ${p?.[key] || "Not mentioned"}`);
+      });
+      lines.push("");
+    });
+
+    lines.push("SIMILARITIES AND DIFFERENCES");
+    lines.push("-".repeat(30));
+    lines.push(comparison?.similaritiesAndDifferences || "Not mentioned");
+    lines.push("");
+    lines.push("RESEARCH GAP");
+    lines.push("-".repeat(30));
+    lines.push(comparison?.researchGap || "Not mentioned");
+    return lines.join("\n");
+  }
+
+  el.compareBtn.addEventListener("click", runComparison);
+  el.regenerateCompareBtn.addEventListener("click", runComparison);
+
+  el.copyCompareBtn.addEventListener("click", async () => {
+    if (!state.comparison) return;
+    await copyText(formatComparisonAsPlainText(state.comparison), el.copyCompareBtn, "Copy Table");
+  });
+
+  el.downloadCompareTxtBtn.addEventListener("click", () => {
+    if (!state.comparison) return;
+    downloadBlob(
+      new Blob([formatComparisonAsPlainText(state.comparison)], { type: "text/plain;charset=utf-8" }),
+      "PaperLens-Comparison.txt"
+    );
+    showToast("Downloaded PaperLens-Comparison.txt");
+  });
+
+  el.downloadCompareDocxBtn.addEventListener("click", async () => {
+    if (!state.comparison) return;
+    await exportDocx(
+      { type: "comparison", comparison: state.comparison },
+      "PaperLens-Comparison.docx"
+    );
+  });
+
+  // ========================================================================
+  // Step 3: Literature Review Options, Generation & Safe Markdown Renderer
+  // ========================================================================
+  document.querySelectorAll(".segmented").forEach((group) => {
+    const optionKey = group.getAttribute("data-option");
+    const buttons = group.querySelectorAll(".seg-btn");
+    buttons.forEach((btn) => {
+      btn.addEventListener("click", () => {
+        buttons.forEach((b) => {
+          b.classList.remove("is-active");
+          b.setAttribute("aria-checked", "false");
+        });
+        btn.classList.add("is-active");
+        btn.setAttribute("aria-checked", "true");
+        state.options[optionKey] = btn.getAttribute("data-value");
+      });
+    });
+  });
+
+  async function runLiteratureReview() {
+    clearError();
+    if (state.papers.length < MIN_PAPERS) {
+      showError("Please upload or paste at least 2 papers first.");
+      return;
+    }
+
+    setLoading(
+      true,
+      "Writing your literature review...",
+      `Length: ${capitalize(state.options.length)} • Citation: ${state.options.citationStyle} • Tone: ${capitalize(state.options.tone)}`
+    );
+
+    try {
+      const response = await fetch("/api/review", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          papers: state.papers.map((p) => ({ name: p.name, text: p.text })),
+          length: state.options.length,
+          citationStyle: state.options.citationStyle,
+          tone: state.options.tone,
+        }),
+      });
+
+      const data = await safeReadJson(response);
+      if (!response.ok) {
+        throw new Error(data?.error || "Failed to generate the literature review.");
+      }
+
+      state.reviewText = data.review;
+      state.reviewMeta = data.meta || { ...state.options, paperCount: state.papers.length };
+      renderReview(state.reviewText, state.reviewMeta);
+      el.reviewOutputCard.hidden = false;
+      el.generateReviewBtnText.textContent = "Regenerate Literature Review";
+      updateStepUI();
+      el.reviewOutputCard.scrollIntoView({ behavior: "smooth", block: "start" });
+    } catch (err) {
+      showError(err.message || "An error occurred while generating the literature review.");
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  /**
+   * Safely append inline **bold** and *italic* text using DOM nodes (no innerHTML).
+   */
+  function appendInlineFormatted(parent, text) {
+    const regex = /(\*\*[^*]+\*\*|\*[^*]+\*)/g;
+    let lastIndex = 0;
+    let match;
+
+    while ((match = regex.exec(text)) !== null) {
+      if (match.index > lastIndex) {
+        parent.appendChild(document.createTextNode(text.slice(lastIndex, match.index)));
+      }
+      const token = match[0];
+      if (token.startsWith("**") && token.endsWith("**")) {
+        const strong = document.createElement("strong");
+        strong.textContent = token.slice(2, -2);
+        parent.appendChild(strong);
+      } else if (token.startsWith("*") && token.endsWith("*")) {
+        const em = document.createElement("em");
+        em.textContent = token.slice(1, -1);
+        parent.appendChild(em);
+      }
+      lastIndex = regex.lastIndex;
+    }
+
+    if (lastIndex < text.length) {
+      parent.appendChild(document.createTextNode(text.slice(lastIndex)));
+    }
+  }
+
+  function renderReview(text, meta) {
+    el.reviewMeta.textContent = "";
+    const pills = [
+      `${meta.citationStyle || state.options.citationStyle} Style`,
+      `${capitalize(meta.tone || state.options.tone)} Tone`,
+      `${capitalize(meta.length || state.options.length)} Length`,
+    ];
+    if (meta.wordCount) pills.push(`${meta.wordCount.toLocaleString()} words`);
+    pills.forEach((label) => {
+      const span = document.createElement("span");
+      span.className = "meta-pill";
+      span.textContent = label;
+      el.reviewMeta.appendChild(span);
+    });
+
+    el.reviewProse.textContent = "";
+    const lines = String(text || "").replace(/\r\n/g, "\n").split("\n");
+    let currentList = null;
+    let inReferences = false;
+
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (!line) {
+        currentList = null;
+        continue;
+      }
+
+      if (/^#\s+literature review\s*$/i.test(line)) continue;
+
+      const h2Match = line.match(/^#{1,2}\s+(.+)$/);
+      if (h2Match) {
+        currentList = null;
+        const headingText = h2Match[1].replace(/\*\*/g, "").trim();
+        inReferences = /^references?\b/i.test(headingText);
+        const h2 = document.createElement("h2");
+        h2.textContent = headingText;
+        el.reviewProse.appendChild(h2);
+        continue;
+      }
+
+      const h3Match = line.match(/^###+\s+(.+)$/);
+      if (h3Match) {
+        currentList = null;
+        const h3 = document.createElement("h3");
+        h3.textContent = h3Match[1].replace(/\*\*/g, "").trim();
+        el.reviewProse.appendChild(h3);
+        continue;
+      }
+
+      const bulletMatch = line.match(/^[-*•]\s+(.+)$/);
+      if (bulletMatch) {
+        if (!currentList) {
+          currentList = document.createElement("ul");
+          el.reviewProse.appendChild(currentList);
+        }
+        const li = document.createElement("li");
+        appendInlineFormatted(li, bulletMatch[1]);
+        currentList.appendChild(li);
+        continue;
+      }
+
+      currentList = null;
+      const p = document.createElement("p");
+      if (inReferences) p.className = "reference-item";
+      appendInlineFormatted(p, line);
+      el.reviewProse.appendChild(p);
+    }
+  }
+
+  function stripMarkdown(md) {
+    return String(md || "")
+      .replace(/^#{1,6}\s+/gm, "")
+      .replace(/\*\*([^*]+)\*\*/g, "$1")
+      .replace(/\*([^*]+)\*/g, "$1")
+      .trim();
+  }
+
+  el.generateReviewBtn.addEventListener("click", runLiteratureReview);
+  el.regenerateReviewBtn.addEventListener("click", runLiteratureReview);
+
+  el.copyReviewBtn.addEventListener("click", async () => {
+    if (!state.reviewText) return;
+    await copyText(stripMarkdown(state.reviewText), el.copyReviewBtn, "Copy");
+  });
+
+  el.downloadReviewTxtBtn.addEventListener("click", () => {
+    if (!state.reviewText) return;
+    downloadBlob(
+      new Blob([stripMarkdown(state.reviewText)], { type: "text/plain;charset=utf-8" }),
+      "PaperLens-Literature-Review.txt"
+    );
+    showToast("Downloaded PaperLens-Literature-Review.txt");
+  });
+
+  el.downloadReviewDocxBtn.addEventListener("click", async () => {
+    if (!state.reviewText) return;
+    await exportDocx(
+      { type: "review", review: state.reviewText, meta: state.reviewMeta },
+      "PaperLens-Literature-Review.docx"
+    );
+  });
+
+  // ========================================================================
+  // Shared Helpers (Copy, Download, DOCX Export, Fetch)
+  // ========================================================================
+  async function copyText(text, buttonEl, defaultLabel) {
+    try {
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(text);
+      } else {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand("copy");
+        ta.remove();
+      }
+      buttonEl.textContent = "Copied!";
+      showToast("Copied to clipboard");
+      setTimeout(() => {
+        buttonEl.textContent = defaultLabel;
+      }, 1800);
+    } catch {
+      showError("Could not copy automatically. Please select the text and copy manually.");
+    }
+  }
+
+  function downloadBlob(blob, filename) {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  async function exportDocx(payload, filename) {
+    clearError();
+    try {
+      const response = await fetch("/api/export-docx", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+
+      if (!response.ok) {
+        const errData = await safeReadJson(response);
+        throw new Error(errData?.error || "Failed to generate Word document.");
+      }
+
+      const blob = await response.blob();
+      downloadBlob(blob, filename);
+      showToast(`Downloaded ${filename}`);
+    } catch (err) {
+      showError(err.message || "Could not download .docx file. Try downloading as .txt instead.");
+    }
+  }
+
+  async function safeReadJson(response) {
+    try {
+      return await response.json();
+    } catch {
+      return null;
+    }
+  }
+
+  function capitalize(str) {
+    if (!str) return "";
+    const s = String(str);
+    return s.charAt(0).toUpperCase() + s.slice(1).toLowerCase();
+  }
+
+  // Check backend health & whether API_KEY is set
+  async function checkHealth() {
+    try {
+      const res = await fetch("/api/health");
+      if (!res.ok) return;
+      const data = await res.json();
+      el.apiKeyBanner.hidden = Boolean(data?.apiKeyConfigured);
+    } catch {
+      // Silently ignore during initial offline preview
+    }
+  }
+
+  renderPaperList();
+  checkHealth();
+})();
