@@ -9,6 +9,8 @@
   const MAX_PAPERS = 5;
   const MIN_PAPERS = 2;
   const MAX_FILE_SIZE_BYTES = 1024 * 1024 * 1024; // 1 GB per file
+  const MAX_SERVER_UPLOAD_BYTES = 3.8 * 1024 * 1024; // Safe under Vercel's 4.5 MB multipart body cap
+  const MAX_CHARS_PER_PAPER = 120000;
 
   const COMPARISON_ROWS = [
     ["Title", "title"],
@@ -266,6 +268,7 @@
       if (paper.source === "pdf" && paper.sizeBytes) metaParts.push(formatBytes(paper.sizeBytes));
       if (paper.pages) metaParts.push(`${paper.pages} page${paper.pages === 1 ? "" : "s"}`);
       if (paper.wordCount) metaParts.push(`${paper.wordCount.toLocaleString()} words`);
+      if (paper.ocr) metaParts.push("OCR");
 
       const meta = document.createElement("div");
       meta.className = "paper-meta";
@@ -308,7 +311,153 @@
     renderPaperList();
   });
 
+  // Browser-side PDF.js loader (lazy-loaded on first PDF upload, self-hosted for strict CSP)
+  let pdfjsPromise = null;
+
+  async function loadPdfjs() {
+    if (!pdfjsPromise) {
+      pdfjsPromise = import("/vendor/pdfjs/pdf.min.mjs").then((lib) => {
+        lib.GlobalWorkerOptions.workerSrc = "/vendor/pdfjs/pdf.worker.min.mjs";
+        return lib;
+      });
+    }
+    return pdfjsPromise;
+  }
+
+  function sanitizePaperText(rawText) {
+    const cleaned = String(rawText || "")
+      .replace(/\u0000/g, "")
+      .replace(/\r\n/g, "\n")
+      .replace(/[ \t]{2,}/g, " ")
+      .replace(/\n{3,}/g, "\n\n")
+      .trim();
+
+    if (cleaned.length <= MAX_CHARS_PER_PAPER) {
+      return cleaned;
+    }
+
+    const headSize = 80000;
+    const tailSize = 39000;
+    return (
+      cleaned.slice(0, headSize) +
+      "\n\n[...middle section truncated to fit length limit...]\n\n" +
+      cleaned.slice(-tailSize)
+    );
+  }
+
+  function joinPageTextItems(items) {
+    let out = "";
+    let lastY = null;
+    let lastEndX = null;
+
+    for (const item of items || []) {
+      if (typeof item?.str !== "string") continue;
+      const str = item.str;
+      const y = Array.isArray(item.transform) ? item.transform[5] : null;
+      const x = Array.isArray(item.transform) ? item.transform[4] : null;
+      const width = typeof item.width === "number" ? item.width : 0;
+
+      if (out.length > 0 && lastY !== null && y !== null && Math.abs(y - lastY) > 2.5) {
+        if (out.endsWith("-") && str && /^[a-z]/.test(str)) {
+          out = out.slice(0, -1);
+        } else if (!out.endsWith("\n")) {
+          out += "\n";
+        }
+        lastEndX = null;
+      } else if (out.length > 0 && str.length > 0 && !/\s$/.test(out) && !/^\s/.test(str)) {
+        const gap = lastEndX !== null && x !== null ? x - lastEndX : null;
+        if (gap === null || gap > 1.2) {
+          out += " ";
+        }
+      }
+
+      out += str;
+      if (item.hasEOL && !out.endsWith("\n")) {
+        out += "\n";
+        lastEndX = null;
+      } else if (x !== null) {
+        lastEndX = x + width;
+      }
+      if (y !== null) {
+        lastY = y;
+      }
+    }
+
+    return out;
+  }
+
+  function isPasswordError(err) {
+    const name = String(err?.name || "");
+    const msg = String(err?.message || "");
+    return name === "PasswordException" || /password|encrypted/i.test(msg);
+  }
+
+  async function extractPdfInBrowser(file) {
+    const pdfjsLib = await loadPdfjs();
+    const arrayBuffer = await file.arrayBuffer();
+    const loadingTask = pdfjsLib.getDocument({
+      data: new Uint8Array(arrayBuffer),
+      cMapUrl: "/vendor/pdfjs/cmaps/",
+      cMapPacked: true,
+      standardFontDataUrl: "/vendor/pdfjs/standard_fonts/",
+      useSystemFonts: true,
+      isEvalSupported: false,
+      verbosity: 0,
+    });
+
+    try {
+      const doc = await loadingTask.promise;
+      const pages = doc.numPages || 0;
+      const pageTexts = [];
+
+      for (let i = 1; i <= pages; i++) {
+        const page = await doc.getPage(i);
+        try {
+          const content = await page.getTextContent({ includeMarkedContent: false });
+          const pageStr = joinPageTextItems(content.items);
+          if (pageStr.trim()) pageTexts.push(pageStr.trim());
+        } finally {
+          if (typeof page.cleanup === "function") page.cleanup();
+        }
+      }
+
+      const text = sanitizePaperText(pageTexts.join("\n\n"));
+      return { pages, text };
+    } finally {
+      await loadingTask.destroy().catch(() => {});
+    }
+  }
+
+  async function extractPdfOnServer(file, useOcr = false) {
+    const formData = new FormData();
+    formData.append("files", file);
+
+    const url = useOcr ? "/api/extract-pdfs?ocr=1" : "/api/extract-pdfs";
+    const response = await fetch(url, {
+      method: "POST",
+      body: formData,
+    });
+
+    if (!response.ok) {
+      throw new Error(
+        await readApiError(response, `Could not read "${file.name}". Please try another PDF or paste its text.`)
+      );
+    }
+
+    const data = await safeReadJson(response);
+    const paper = Array.isArray(data?.papers) ? data.papers[0] : null;
+    if (!paper) {
+      throw new Error(
+        data?.error ||
+          (Array.isArray(data?.warnings) && data.warnings[0]) ||
+          `Could not extract text from "${file.name}".`
+      );
+    }
+    return paper;
+  }
+
   async function handlePdfFiles(fileList) {
+    if (state.busy) return;
     clearError();
     const incoming = Array.from(fileList || []);
     if (incoming.length === 0) return;
@@ -320,73 +469,128 @@
     }
 
     const validFiles = [];
-    const clientErrors = [];
+    const errors = [];
 
     for (const file of incoming) {
       const isPdf = file.type === "application/pdf" || /\.pdf$/i.test(file.name);
       if (!isPdf) {
-        clientErrors.push(`"${file.name}" is not a PDF file.`);
+        errors.push(`"${file.name}" is not a PDF file.`);
         continue;
       }
       if (file.size > MAX_FILE_SIZE_BYTES) {
-        clientErrors.push(`"${file.name}" is larger than 1 GB (${formatBytes(file.size)}).`);
+        errors.push(`"${file.name}" is larger than 1 GB (${formatBytes(file.size)}).`);
         continue;
       }
       if (validFiles.length >= remainingSlots) {
-        clientErrors.push(`Limit of ${MAX_PAPERS} papers reached; "${file.name}" was skipped.`);
+        errors.push(`Limit of ${MAX_PAPERS} papers reached; "${file.name}" was skipped.`);
         continue;
       }
       validFiles.push(file);
     }
 
     if (validFiles.length === 0) {
-      showError(clientErrors.join(" "));
+      showError(errors.join(" "));
       return;
     }
 
-    const formData = new FormData();
-    validFiles.forEach((f) => formData.append("files", f));
-
-    setLoading(
-      true,
-      `Reading ${validFiles.length} PDF${validFiles.length === 1 ? "" : "s"}...`,
-      "Extracting selectable text on the server."
-    );
+    let addedCount = 0;
 
     try {
-      const response = await fetch("/api/extract-pdfs", {
-        method: "POST",
-        body: formData,
-      });
+      for (let i = 0; i < validFiles.length; i++) {
+        const file = validFiles[i];
+        setLoading(
+          true,
+          `Reading PDF ${i + 1} of ${validFiles.length}...`,
+          `Extracting text from "${file.name}" directly in your browser.`
+        );
 
-      const data = await safeReadJson(response);
-      if (!response.ok) {
-        throw new Error(data?.error || "Could not read the uploaded PDF file(s).");
+        let localResult = null;
+        let localError = null;
+
+        try {
+          localResult = await extractPdfInBrowser(file);
+        } catch (err) {
+          if (isPasswordError(err)) {
+            errors.push(`"${file.name}" is password-protected. Please unlock it or paste its text instead.`);
+            continue;
+          }
+          localError = err;
+          console.warn(`Browser PDF extraction failed for "${file.name}", falling back to server:`, err);
+        }
+
+        const localText = localResult?.text || "";
+        const localNonSpace = localText.replace(/\s+/g, "").length;
+
+        if (localNonSpace >= 30) {
+          const wordCount = localText.split(/\s+/).filter(Boolean).length;
+          state.papers.push({
+            id: makeId(),
+            name: file.name,
+            source: "pdf",
+            sizeBytes: file.size,
+            pages: localResult.pages || 0,
+            wordCount,
+            text: localText,
+            ocr: false,
+          });
+          addedCount++;
+          renderPaperList();
+          continue;
+        }
+
+        // Scanned / image-only PDF or browser parser failure -> fallback to server (with Gemini OCR for scanned PDFs)
+        const isSmallEnoughForServer = file.size <= MAX_SERVER_UPLOAD_BYTES;
+        const isLocalHost = ["localhost", "127.0.0.1"].includes(window.location.hostname);
+
+        if (isSmallEnoughForServer || isLocalHost) {
+          const needsOcr = !localError;
+          setLoading(
+            true,
+            needsOcr ? `Reading scanned PDF (${i + 1}/${validFiles.length})...` : `Retrying "${file.name}" on server...`,
+            needsOcr
+              ? `No selectable text found in "${file.name}". Using AI OCR to read it.`
+              : `Using server-side PDF parser as a fallback.`
+          );
+
+          try {
+            const serverPaper = await extractPdfOnServer(file, needsOcr);
+            state.papers.push({
+              id: makeId(),
+              name: serverPaper.name || file.name,
+              source: "pdf",
+              sizeBytes: serverPaper.sizeBytes || file.size,
+              pages: serverPaper.pages || localResult?.pages || 0,
+              wordCount: serverPaper.wordCount || serverPaper.text.split(/\s+/).filter(Boolean).length,
+              text: serverPaper.text,
+              ocr: Boolean(serverPaper.ocr),
+            });
+            addedCount++;
+            renderPaperList();
+            continue;
+          } catch (serverErr) {
+            errors.push(serverErr.message || `Could not read "${file.name}".`);
+            continue;
+          }
+        }
+
+        if (localError) {
+          errors.push(
+            `"${file.name}" could not be read in your browser (${formatBytes(file.size)} exceeds the 3.8 MB server fallback limit). Try pasting its text instead.`
+          );
+        } else {
+          errors.push(
+            `"${file.name}" appears to be a scanned image PDF with no selectable text and is larger than 3.8 MB. Try pasting the paper's text or running OCR first.`
+          );
+        }
       }
 
-      const added = Array.isArray(data?.papers) ? data.papers : [];
-      added.forEach((p) => {
-        state.papers.push({
-          id: makeId(),
-          name: p.name,
-          source: "pdf",
-          sizeBytes: p.sizeBytes,
-          pages: p.pages,
-          wordCount: p.wordCount,
-          text: p.text,
-        });
-      });
-
-      renderPaperList();
-
-      const allWarnings = [...clientErrors, ...(Array.isArray(data?.warnings) ? data.warnings : [])];
-      if (allWarnings.length > 0) {
-        showError(allWarnings.join(" "), true);
-      } else if (added.length > 0) {
-        showToast(`Added ${added.length} PDF${added.length === 1 ? "" : "s"}`);
+      if (addedCount === 0 && errors.length > 0) {
+        showError(errors.join(" "));
+      } else if (errors.length > 0) {
+        showError(errors.join(" "), true);
+      } else if (addedCount > 0) {
+        showToast(`Added ${addedCount} PDF${addedCount === 1 ? "" : "s"}`);
       }
-    } catch (err) {
-      showError(err.message || "Failed to extract text from PDF.");
     } finally {
       el.fileInput.value = "";
       setLoading(false);
@@ -465,6 +669,7 @@
   // Step 2: Compare Papers API & Rendering
   // ========================================================================
   async function runComparison() {
+    if (state.busy) return;
     clearError();
     if (state.papers.length < MIN_PAPERS || state.papers.length > MAX_PAPERS) {
       showError(`Please add between ${MIN_PAPERS} and ${MAX_PAPERS} papers to compare.`);
@@ -474,7 +679,7 @@
     setLoading(
       true,
       `Comparing ${state.papers.length} papers side by side...`,
-      "Extracting structured insights strictly from your text (takes 20–30 seconds)."
+      "Extracting structured insights strictly from your text."
     );
 
     try {
@@ -486,9 +691,13 @@
         }),
       });
 
-      const data = await safeReadJson(response);
       if (!response.ok) {
-        throw new Error(data?.error || "Failed to compare papers. Please try again.");
+        throw new Error(await readApiError(response, "Failed to compare papers. Please try again."));
+      }
+
+      const data = await safeReadJson(response);
+      if (!data?.comparison) {
+        throw new Error("The server returned an invalid comparison response. Please click Regenerate.");
       }
 
       state.comparison = data.comparison;
@@ -616,6 +825,7 @@
   });
 
   async function runLiteratureReview() {
+    if (state.busy) return;
     clearError();
     if (state.papers.length < MIN_PAPERS) {
       showError("Please upload or paste at least 2 papers first.");
@@ -640,9 +850,13 @@
         }),
       });
 
-      const data = await safeReadJson(response);
       if (!response.ok) {
-        throw new Error(data?.error || "Failed to generate the literature review.");
+        throw new Error(await readApiError(response, "Failed to generate the literature review."));
+      }
+
+      const data = await safeReadJson(response);
+      if (!data?.review) {
+        throw new Error("The server returned an empty literature review. Please click Regenerate.");
       }
 
       state.reviewText = data.review;
@@ -838,8 +1052,7 @@
       });
 
       if (!response.ok) {
-        const errData = await safeReadJson(response);
-        throw new Error(errData?.error || "Failed to generate Word document.");
+        throw new Error(await readApiError(response, "Failed to generate Word document."));
       }
 
       const blob = await response.blob();
@@ -856,6 +1069,33 @@
     } catch {
       return null;
     }
+  }
+
+  async function readApiError(response, fallback) {
+    try {
+      const text = await response.text();
+      if (text) {
+        try {
+          const parsed = JSON.parse(text);
+          if (parsed?.error) return parsed.error;
+        } catch {
+          // Non-JSON response (e.g., Vercel platform 413 / 504 page)
+        }
+      }
+    } catch {
+      // Ignore body read error and fall back to status-based message
+    }
+
+    if (response.status === 413) {
+      return "The uploaded file exceeds Vercel's 4.5 MB request size limit. Try pasting the paper's text or using a smaller PDF.";
+    }
+    if (response.status === 504) {
+      return "The request timed out on the server. Try fewer papers or click Regenerate.";
+    }
+    if (response.status === 429) {
+      return "Too many requests right now. Please wait a minute and try again.";
+    }
+    return fallback || `Request failed (HTTP ${response.status}).`;
   }
 
   function capitalize(str) {

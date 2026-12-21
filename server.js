@@ -22,14 +22,152 @@ const pdfParse = require("pdf-parse/lib/pdf-parse.js");
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
 const MODEL = process.env.GEMINI_MODEL || "gemini-3.5-flash-lite";
-const MIN_COMPARE_MS = 20 * 1000; // minimum 20 seconds
-const MAX_COMPARE_MS = 30 * 1000; // maximum 30 seconds
-const COMPARE_TIMEOUT_MS = 29500; // leave 500ms headroom to return HTTP response within 30s
+const COMPARE_TIMEOUT_MS = 55 * 1000; // fit within Vercel's 60s maxDuration
+const REVIEW_TIMEOUT_MS = 55 * 1000;
+const OCR_TIMEOUT_MS = 50 * 1000;
+const MAX_OCR_FILE_BYTES = 15 * 1024 * 1024; // 15 MB locally (4.5 MB cap on Vercel)
 const MAX_FILE_SIZE_BYTES = 1024 * 1024 * 1024; // 1 GB per file
 const MAX_JSON_BODY_LIMIT = "1024mb"; // 1 GB text payload limit
 const MIN_PAPERS = 2;
 const MAX_PAPERS = 5;
 const MAX_CHARS_PER_PAPER = 120000;
+
+let cachedPdfjs = null;
+
+async function getPdfjs() {
+  if (!cachedPdfjs) {
+    cachedPdfjs = await import("pdfjs-dist/legacy/build/pdf.mjs");
+  }
+  return cachedPdfjs;
+}
+
+function joinPageTextItems(items) {
+  let out = "";
+  let lastY = null;
+  let lastEndX = null;
+
+  for (const item of items || []) {
+    if (typeof item?.str !== "string") continue;
+    const str = item.str;
+    const y = Array.isArray(item.transform) ? item.transform[5] : null;
+    const x = Array.isArray(item.transform) ? item.transform[4] : null;
+    const width = typeof item.width === "number" ? item.width : 0;
+
+    if (out.length > 0 && lastY !== null && y !== null && Math.abs(y - lastY) > 2.5) {
+      if (out.endsWith("-") && str && /^[a-z]/.test(str)) {
+        out = out.slice(0, -1);
+      } else if (!out.endsWith("\n")) {
+        out += "\n";
+      }
+      lastEndX = null;
+    } else if (out.length > 0 && str.length > 0 && !/\s$/.test(out) && !/^\s/.test(str)) {
+      const gap = lastEndX !== null && x !== null ? x - lastEndX : null;
+      if (gap === null || gap > 1.2) {
+        out += " ";
+      }
+    }
+
+    out += str;
+    if (item.hasEOL && !out.endsWith("\n")) {
+      out += "\n";
+      lastEndX = null;
+    } else if (x !== null) {
+      lastEndX = x + width;
+    }
+    if (y !== null) {
+      lastY = y;
+    }
+  }
+
+  return out;
+}
+
+async function extractTextWithPdfJs(pdfBytes) {
+  const pdfjsLib = await getPdfjs();
+  const loadingTask = pdfjsLib.getDocument({
+    data: new Uint8Array(pdfBytes),
+    useSystemFonts: true,
+    disableFontFace: true,
+    isEvalSupported: false,
+    verbosity: 0,
+  });
+
+  try {
+    const doc = await loadingTask.promise;
+    const pageTexts = [];
+    for (let i = 1; i <= doc.numPages; i++) {
+      const page = await doc.getPage(i);
+      try {
+        const content = await page.getTextContent({ includeMarkedContent: false });
+        const pageStr = joinPageTextItems(content.items);
+        if (pageStr.trim()) pageTexts.push(pageStr.trim());
+      } finally {
+        if (typeof page.cleanup === "function") page.cleanup();
+      }
+    }
+    return {
+      pages: doc.numPages,
+      text: pageTexts.join("\n\n"),
+    };
+  } finally {
+    await loadingTask.destroy().catch(() => {});
+  }
+}
+
+async function extractTextWithGeminiOcr(fileBuffer) {
+  const ai = getAiClient();
+  const interaction = await withTimeout(
+    ai.interactions.create({
+      model: MODEL,
+      store: false,
+      generation_config: {
+        thinking_level: "low",
+      },
+      input: [
+        {
+          type: "document",
+          mime_type: "application/pdf",
+          data: fileBuffer.toString("base64"),
+        },
+        {
+          type: "text",
+          text: 'Extract and transcribe all readable text from this research paper PDF verbatim, preserving headings, authors, year, sections, tables (as plain text), and references. Do NOT summarize, invent, or add commentary. If the PDF is blank or contains no readable text at all, respond with exactly "[[NO_READABLE_TEXT]]" and nothing else.',
+        },
+      ],
+    }),
+    OCR_TIMEOUT_MS,
+    "PDF OCR timed out. Please try a smaller PDF or paste its text instead."
+  );
+
+  const raw = String(interaction?.output_text || "").trim();
+  if (!raw || raw.includes("[[NO_READABLE_TEXT]]")) {
+    return "";
+  }
+  return raw;
+}
+
+function isPasswordError(err) {
+  const name = String(err?.name || "");
+  const msg = String(err?.message || "");
+  return name === "PasswordException" || /password|encrypted/i.test(msg);
+}
+
+async function withTimeout(promise, ms, message) {
+  let timeoutId;
+  const timeoutPromise = new Promise((_, reject) => {
+    timeoutId = setTimeout(() => {
+      const err = new Error(message);
+      err.name = "AbortError";
+      reject(err);
+    }, ms);
+  });
+
+  try {
+    return await Promise.race([promise, timeoutPromise]);
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
 
 // Trust Vercel / reverse-proxy headers so express-rate-limit identifies real client IPs
 app.set("trust proxy", 1);
@@ -246,7 +384,7 @@ function mapAiError(error) {
   if (/timed out|aborted|aborterror/i.test(msg) || error?.name === "AbortError") {
     return {
       status: 504,
-      message: "Comparison reached the 30-second maximum time limit. Please click Regenerate to try again.",
+      message: msg || "The AI request timed out. Please click Regenerate to try again.",
     };
   }
   if (/fetch failed|enotfound|econnreset|network|timeout/i.test(msg)) {
@@ -277,10 +415,18 @@ app.get("/api/health", (_req, res) => {
   });
 });
 
-// Upload & extract PDF text endpoint
+// Upload & extract PDF text endpoint (modern pdfjs-dist -> pdf-parse fallback -> Gemini OCR fallback)
 app.post("/api/extract-pdfs", (req, res) => {
   upload.array("files", MAX_PAPERS)(req, res, async (uploadErr) => {
+    const uploadedFiles = Array.isArray(req.files) ? req.files : [];
+    const cleanupUploaded = async () => {
+      await Promise.all(
+        uploadedFiles.map((f) => (f?.path ? fs.promises.unlink(f.path).catch(() => {}) : Promise.resolve()))
+      );
+    };
+
     if (uploadErr) {
+      await cleanupUploaded();
       if (uploadErr instanceof multer.MulterError) {
         if (uploadErr.code === "LIMIT_FILE_SIZE") {
           return res.status(413).json({
@@ -297,31 +443,88 @@ app.post("/api/extract-pdfs", (req, res) => {
       return res.status(400).json({ error: uploadErr.message || "Invalid file upload." });
     }
 
-    const files = req.files || [];
-    if (files.length === 0) {
+    if (uploadedFiles.length === 0) {
       return res.status(400).json({ error: "No PDF files were uploaded." });
     }
+
+    const forceOcr = req.query?.ocr === "1" || req.query?.ocr === "true";
+    const apiKeyConfigured = Boolean(
+      (process.env.API_KEY || "").trim() && (process.env.API_KEY || "").trim() !== "your_api_key_here"
+    );
 
     const extracted = [];
     const errors = [];
 
-    for (const file of files) {
+    for (const file of uploadedFiles) {
       try {
         const fileBuffer = await fs.promises.readFile(file.path);
-        // Copy into a standalone Uint8Array so pdf.js never reads past byteOffset on pooled Buffers
         const standalonePdfBytes = new Uint8Array(
           fileBuffer.buffer.slice(
             fileBuffer.byteOffset,
             fileBuffer.byteOffset + fileBuffer.byteLength
           )
         );
-        const parsed = await pdfParse(standalonePdfBytes);
-        const text = sanitizePaperText(parsed?.text || "");
-        const nonSpaceLength = text.replace(/\s+/g, "").length;
+
+        let text = "";
+        let pages = 0;
+        let usedOcr = false;
+
+        if (!forceOcr) {
+          // Primary: modern pdfjs-dist extraction
+          try {
+            const pdfjsResult = await extractTextWithPdfJs(standalonePdfBytes);
+            text = sanitizePaperText(pdfjsResult.text);
+            pages = pdfjsResult.pages || 0;
+          } catch (pdfjsErr) {
+            if (isPasswordError(pdfjsErr)) {
+              errors.push(
+                `"${file.originalname}" is password-protected. Please unlock the PDF or paste its text instead.`
+              );
+              continue;
+            }
+            console.warn(`pdfjs-dist failed for ${file.originalname}, trying pdf-parse fallback:`, pdfjsErr.message);
+
+            // Secondary fallback: pdf-parse
+            try {
+              const parsed = await pdfParse(new Uint8Array(standalonePdfBytes));
+              text = sanitizePaperText(parsed?.text || "");
+              pages = parsed?.numpages || 0;
+            } catch (parseErr) {
+              if (isPasswordError(parseErr)) {
+                errors.push(
+                  `"${file.originalname}" is password-protected. Please unlock the PDF or paste its text instead.`
+                );
+                continue;
+              }
+              console.warn(`pdf-parse fallback failed for ${file.originalname}:`, parseErr.message);
+            }
+          }
+        }
+
+        // Tertiary fallback: Gemini multimodal PDF OCR for scanned/image-only or tricky PDFs
+        let nonSpaceLength = text.replace(/\s+/g, "").length;
+        if (nonSpaceLength < 30 && apiKeyConfigured && file.size <= MAX_OCR_FILE_BYTES) {
+          try {
+            const ocrText = await extractTextWithGeminiOcr(fileBuffer);
+            const cleanedOcr = sanitizePaperText(ocrText);
+            if (cleanedOcr.replace(/\s+/g, "").length >= 30) {
+              text = cleanedOcr;
+              nonSpaceLength = text.replace(/\s+/g, "").length;
+              usedOcr = true;
+            }
+          } catch (ocrErr) {
+            console.error(`Gemini OCR fallback failed for ${file.originalname}:`, ocrErr.message);
+            if (forceOcr) {
+              const mapped = mapAiError(ocrErr);
+              errors.push(`OCR could not read "${file.originalname}": ${mapped.message}`);
+              continue;
+            }
+          }
+        }
 
         if (nonSpaceLength < 30) {
           errors.push(
-            `"${file.originalname}" could not be read or appears to be a scanned image PDF with no selectable text. Try using the "Paste text / abstract" option.`
+            `"${file.originalname}" could not be read or appears to be a scanned image PDF with no selectable text. Try pasting the paper's text or abstract instead.`
           );
           continue;
         }
@@ -331,12 +534,13 @@ app.post("/api/extract-pdfs", (req, res) => {
           name: file.originalname,
           source: "pdf",
           sizeBytes: file.size,
-          pages: parsed?.numpages || 0,
+          pages,
           wordCount,
           text,
+          ocr: usedOcr,
         });
       } catch (err) {
-        console.error(`PDF parse failed for ${file.originalname}:`, err.message);
+        console.error(`PDF extraction failed for ${file.originalname}:`, err.message);
         errors.push(
           `"${file.originalname}" is corrupted, password-protected, or unreadable. Please try another PDF or paste its text.`
         );
@@ -361,11 +565,7 @@ app.post("/api/extract-pdfs", (req, res) => {
   });
 });
 
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-// Compare 2-5 papers and return structured JSON (enforces 20s–30s total time)
+// Compare 2-5 papers and return structured JSON
 app.post("/api/compare", aiLimiter, async (req, res) => {
   const startTime = Date.now();
   try {
@@ -400,37 +600,24 @@ Return the result strictly matching the requested JSON schema.
 ${formatPapersForPrompt(papers)}
 `.trim();
 
-    let timeoutId;
-    const timeoutPromise = new Promise((_, reject) => {
-      timeoutId = setTimeout(() => {
-        const err = new Error("Comparison timed out after 30 seconds.");
-        err.name = "AbortError";
-        reject(err);
-      }, COMPARE_TIMEOUT_MS);
-    });
-
-    let interaction;
-    try {
-      interaction = await Promise.race([
-        ai.interactions.create({
-          model: MODEL,
-          store: false,
-          system_instruction: `${BASE_GROUNDING_RULES}\nYou MUST respond with valid JSON matching the provided schema.`,
-          input: prompt,
-          generation_config: {
-            thinking_level: "low",
-          },
-          response_format: {
-            type: "text",
-            mime_type: "application/json",
-            schema: COMPARISON_SCHEMA,
-          },
-        }),
-        timeoutPromise,
-      ]);
-    } finally {
-      clearTimeout(timeoutId);
-    }
+    const interaction = await withTimeout(
+      ai.interactions.create({
+        model: MODEL,
+        store: false,
+        system_instruction: `${BASE_GROUNDING_RULES}\nYou MUST respond with valid JSON matching the provided schema.`,
+        input: prompt,
+        generation_config: {
+          thinking_level: "low",
+        },
+        response_format: {
+          type: "text",
+          mime_type: "application/json",
+          schema: COMPARISON_SCHEMA,
+        },
+      }),
+      COMPARE_TIMEOUT_MS,
+      "Comparison timed out after 55 seconds. Try fewer papers or shorter pasted excerpts, then click Regenerate."
+    );
 
     const rawText = interaction.output_text || "";
     if (!rawText.trim()) {
@@ -443,14 +630,20 @@ ${formatPapersForPrompt(papers)}
     try {
       parsed = JSON.parse(rawText);
     } catch {
-      // Fallback: extract JSON object block if wrapped in fences
+      // Fallback: extract JSON object block if wrapped in markdown fences
       const match = rawText.match(/\{[\s\S]*\}/);
       if (!match) {
         return res.status(502).json({
           error: "Could not parse the AI comparison response as JSON. Please click Regenerate.",
         });
       }
-      parsed = JSON.parse(match[0]);
+      try {
+        parsed = JSON.parse(match[0]);
+      } catch {
+        return res.status(502).json({
+          error: "The AI comparison response was incomplete or invalid JSON. Please click Regenerate.",
+        });
+      }
     }
 
     // Ensure every expected field exists with safe fallback
@@ -467,11 +660,10 @@ ${formatPapersForPrompt(papers)}
       futureWork: String(item?.futureWork || "Not mentioned"),
     }));
 
-    // Enforce minimum 20 seconds total comparing time (capped strictly below 30s)
-    const elapsed = Date.now() - startTime;
-    const remainingMinMs = MIN_COMPARE_MS - elapsed;
-    if (remainingMinMs > 0) {
-      await sleep(Math.min(remainingMinMs, Math.max(0, MAX_COMPARE_MS - elapsed - 200)));
+    if (normalizedPapers.length === 0) {
+      return res.status(502).json({
+        error: "The AI service returned an empty comparison table. Please click Regenerate.",
+      });
     }
 
     return res.json({
@@ -503,6 +695,13 @@ app.post("/api/review", aiLimiter, async (req, res) => {
       name: String(p?.name || `Paper ${idx + 1}`).slice(0, 160),
       text: String(p?.text || "").trim(),
     }));
+
+    const invalidIdx = papers.findIndex((p) => p.text.replace(/\s+/g, "").length < 30);
+    if (invalidIdx !== -1) {
+      return res.status(400).json({
+        error: `"${papers[invalidIdx].name}" does not contain enough text to generate a review. Please provide at least a short abstract.`,
+      });
+    }
 
     const length = ["short", "medium", "long"].includes(req.body?.length) ? req.body.length : "medium";
     const citationStyle = ["apa", "ieee"].includes(String(req.body?.citationStyle || "").toLowerCase())
@@ -557,15 +756,19 @@ PAPERS:
 ${formatPapersForPrompt(papers)}
 `.trim();
 
-    const interaction = await ai.interactions.create({
-      model: MODEL,
-      store: false,
-      system_instruction: BASE_GROUNDING_RULES,
-      generation_config: {
-        thinking_level: "low",
-      },
-      input: prompt,
-    });
+    const interaction = await withTimeout(
+      ai.interactions.create({
+        model: MODEL,
+        store: false,
+        system_instruction: BASE_GROUNDING_RULES,
+        generation_config: {
+          thinking_level: "low",
+        },
+        input: prompt,
+      }),
+      REVIEW_TIMEOUT_MS,
+      "Literature review generation timed out after 55 seconds. Please try a shorter length or click Regenerate."
+    );
 
     const reviewText = String(interaction.output_text || "").trim();
     if (!reviewText) {
@@ -630,6 +833,19 @@ app.post("/api/export-docx", async (req, res) => {
     console.error("Error generating .docx:", error);
     return res.status(500).json({ error: "Failed to generate the Word document. Please try downloading as .txt." });
   }
+});
+
+// Handle JSON body parsing errors cleanly (e.g., payload too large or invalid JSON)
+app.use((err, req, res, next) => {
+  if (err && (err.type === "entity.too.large" || err.status === 413)) {
+    return res.status(413).json({
+      error: "The request payload is too large. Try shorter excerpts or fewer papers.",
+    });
+  }
+  if (err instanceof SyntaxError && "body" in err) {
+    return res.status(400).json({ error: "Invalid JSON payload received by server." });
+  }
+  return next(err);
 });
 
 // Catch-all for unknown /api routes
