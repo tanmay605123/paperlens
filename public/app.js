@@ -9,7 +9,10 @@
   const MAX_PAPERS = 5;
   const MIN_PAPERS = 2;
   const MAX_FILE_SIZE_BYTES = 1024 * 1024 * 1024; // 1 GB per file
+  const RANGE_READ_THRESHOLD_BYTES = 16 * 1024 * 1024; // Use chunked range streaming above 16 MB
   const MAX_SERVER_UPLOAD_BYTES = 3.8 * 1024 * 1024; // Safe under Vercel's 4.5 MB multipart body cap
+  const MAX_OCR_RENDER_PAGES = 10;
+  const MAX_OCR_PAYLOAD_BYTES = 3.2 * 1024 * 1024; // Safe under Vercel's 4.5 MB JSON cap
   const MAX_CHARS_PER_PAPER = 120000;
 
   const COMPARISON_ROWS = [
@@ -392,26 +395,178 @@
     return name === "PasswordException" || /password|encrypted/i.test(msg);
   }
 
-  async function extractPdfInBrowser(file) {
+  function createFileRangeTransport(pdfjsLib, file, initialData) {
+    class FileRangeTransport extends pdfjsLib.PDFDataRangeTransport {
+      constructor() {
+        super(file.size, initialData, false, file.name);
+      }
+      requestDataRange(begin, end) {
+        const safeBegin = Math.max(0, begin);
+        const safeEnd = Math.min(file.size, end);
+        file
+          .slice(safeBegin, safeEnd)
+          .arrayBuffer()
+          .then((buf) => this.onDataRange(safeBegin, new Uint8Array(buf)))
+          .catch((err) => {
+            console.warn("Range read failed:", err);
+            this.onDataRange(safeBegin, new Uint8Array(0));
+          });
+      }
+    }
+    return new FileRangeTransport();
+  }
+
+  function selectPageIndices(totalPages, maxCount) {
+    if (totalPages <= maxCount) {
+      return Array.from({ length: totalPages }, (_, i) => i + 1);
+    }
+    const headCount = Math.max(1, maxCount - 2);
+    const tailCount = maxCount - headCount;
+    const indices = [];
+    for (let i = 1; i <= headCount; i++) indices.push(i);
+    for (let i = Math.max(headCount + 1, totalPages - tailCount + 1); i <= totalPages; i++) {
+      indices.push(i);
+    }
+    return indices;
+  }
+
+  async function renderPagesForOcr(doc, totalPages, onProgress) {
+    const pageNums = selectPageIndices(totalPages, MAX_OCR_RENDER_PAGES);
+    const images = [];
+    let totalBytes = 0;
+
+    for (let idx = 0; idx < pageNums.length; idx++) {
+      const pageNum = pageNums[idx];
+      if (onProgress) onProgress(`Preparing scanned page ${idx + 1} of ${pageNums.length} (page ${pageNum})...`);
+
+      const page = await doc.getPage(pageNum);
+      try {
+        const baseViewport = page.getViewport({ scale: 1 });
+        const maxSide = 1280;
+        const scale = Math.min(1.6, maxSide / Math.max(1, baseViewport.width, baseViewport.height));
+        const viewport = page.getViewport({ scale });
+
+        const canvas = document.createElement("canvas");
+        canvas.width = Math.max(1, Math.floor(viewport.width));
+        canvas.height = Math.max(1, Math.floor(viewport.height));
+        const ctx = canvas.getContext("2d", { alpha: false });
+        if (!ctx) continue;
+
+        ctx.fillStyle = "#ffffff";
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+        await page.render({ canvasContext: ctx, viewport }).promise;
+
+        let quality = 0.72;
+        let dataUrl = canvas.toDataURL("image/jpeg", quality);
+        let approxBytes = Math.floor((dataUrl.length * 3) / 4);
+
+        if (totalBytes + approxBytes > MAX_OCR_PAYLOAD_BYTES && images.length > 0) {
+          quality = 0.52;
+          dataUrl = canvas.toDataURL("image/jpeg", quality);
+          approxBytes = Math.floor((dataUrl.length * 3) / 4);
+        }
+
+        // Clean up canvas memory promptly
+        canvas.width = 0;
+        canvas.height = 0;
+
+        if (totalBytes + approxBytes > MAX_OCR_PAYLOAD_BYTES && images.length > 0) {
+          break;
+        }
+
+        const base64 = dataUrl.split(",")[1] || "";
+        if (base64) {
+          images.push({ mimeType: "image/jpeg", data: base64 });
+          totalBytes += approxBytes;
+        }
+      } finally {
+        if (typeof page.cleanup === "function") page.cleanup();
+      }
+    }
+
+    return images;
+  }
+
+  async function ocrImagesOnServer(file, pages, images) {
+    const response = await fetch("/api/ocr-pages", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: file.name,
+        pages,
+        images,
+      }),
+    });
+
+    if (!response.ok) {
+      throw new Error(
+        await readApiError(response, `OCR could not read "${file.name}". Try pasting its text instead.`)
+      );
+    }
+
+    const data = await safeReadJson(response);
+    if (!data?.paper) {
+      throw new Error(data?.error || `OCR could not extract text from "${file.name}".`);
+    }
+    return data.paper;
+  }
+
+  async function extractPdfInBrowser(file, onProgress) {
     const pdfjsLib = await loadPdfjs();
-    const arrayBuffer = await file.arrayBuffer();
-    const loadingTask = pdfjsLib.getDocument({
-      data: new Uint8Array(arrayBuffer),
+    const baseOptions = {
       cMapUrl: "/vendor/pdfjs/cmaps/",
       cMapPacked: true,
       standardFontDataUrl: "/vendor/pdfjs/standard_fonts/",
       useSystemFonts: true,
       isEvalSupported: false,
       verbosity: 0,
-    });
+    };
+
+    let loadingTask;
+    if (file.size > RANGE_READ_THRESHOLD_BYTES && typeof pdfjsLib.PDFDataRangeTransport === "function") {
+      // Chunked range streaming lets browsers read PDFs up to 1 GB using only a few MB of RAM
+      const initLen = Math.min(65536, file.size);
+      const initialData = new Uint8Array(await file.slice(0, initLen).arrayBuffer());
+      const range = createFileRangeTransport(pdfjsLib, file, initialData);
+      loadingTask = pdfjsLib.getDocument({
+        ...baseOptions,
+        range,
+        rangeChunkSize: 262144,
+      });
+    } else {
+      const arrayBuffer = await file.arrayBuffer();
+      loadingTask = pdfjsLib.getDocument({
+        ...baseOptions,
+        data: new Uint8Array(arrayBuffer),
+      });
+    }
 
     try {
       const doc = await loadingTask.promise;
       const pages = doc.numPages || 0;
       const pageTexts = [];
 
-      for (let i = 1; i <= pages; i++) {
-        const page = await doc.getPage(i);
+      // For very long documents (> 120 pages), read first 80 + last 40 pages to stay fast
+      const pagesToRead =
+        pages > 120
+          ? [
+              ...Array.from({ length: 80 }, (_, i) => i + 1),
+              ...Array.from({ length: 40 }, (_, i) => pages - 39 + i),
+            ]
+          : Array.from({ length: pages }, (_, i) => i + 1);
+
+      let insertedGap = false;
+      for (let idx = 0; idx < pagesToRead.length; idx++) {
+        const pageNum = pagesToRead[idx];
+        if (onProgress && (idx === 0 || (idx + 1) % 5 === 0 || idx === pagesToRead.length - 1)) {
+          onProgress(`Reading page ${pageNum} of ${pages} in "${file.name}"...`);
+        }
+        if (pages > 120 && idx === 80 && !insertedGap) {
+          pageTexts.push("[...middle pages skipped for length limit...]");
+          insertedGap = true;
+        }
+        const page = await doc.getPage(pageNum);
         try {
           const content = await page.getTextContent({ includeMarkedContent: false });
           const pageStr = joinPageTextItems(content.items);
@@ -422,7 +577,16 @@
       }
 
       const text = sanitizePaperText(pageTexts.join("\n\n"));
-      return { pages, text };
+      const nonSpace = text.replace(/\s+/g, "").length;
+
+      // If no selectable text found, render representative pages to compact JPEGs for OCR
+      // (works for scanned PDFs up to 1 GB even on Vercel!)
+      let ocrImages = null;
+      if (nonSpace < 30 && pages > 0) {
+        ocrImages = await renderPagesForOcr(doc, pages, onProgress);
+      }
+
+      return { pages, text, ocrImages };
     } finally {
       await loadingTask.destroy().catch(() => {});
     }
@@ -508,7 +672,9 @@
         let localError = null;
 
         try {
-          localResult = await extractPdfInBrowser(file);
+          localResult = await extractPdfInBrowser(file, (msg) => {
+            setLoading(true, `Reading PDF ${i + 1} of ${validFiles.length}...`, msg);
+          });
         } catch (err) {
           if (isPasswordError(err)) {
             errors.push(`"${file.name}" is password-protected. Please unlock it or paste its text instead.`);
@@ -538,7 +704,39 @@
           continue;
         }
 
-        // Scanned / image-only PDF or browser parser failure -> fallback to server (with Gemini OCR for scanned PDFs)
+        // Scanned / image-only PDF: send compact rendered page images for OCR (works up to 1 GB even on Vercel!)
+        if (Array.isArray(localResult?.ocrImages) && localResult.ocrImages.length > 0) {
+          setLoading(
+            true,
+            `Reading scanned PDF (${i + 1}/${validFiles.length})...`,
+            `No selectable text found in "${file.name}". Running AI OCR on ${localResult.ocrImages.length} page${localResult.ocrImages.length === 1 ? "" : "s"}...`
+          );
+          try {
+            const ocrPaper = await ocrImagesOnServer(file, localResult.pages || 0, localResult.ocrImages);
+            state.papers.push({
+              id: makeId(),
+              name: ocrPaper.name || file.name,
+              source: "pdf",
+              sizeBytes: file.size,
+              pages: ocrPaper.pages || localResult.pages || 0,
+              wordCount: ocrPaper.wordCount || ocrPaper.text.split(/\s+/).filter(Boolean).length,
+              text: ocrPaper.text,
+              ocr: true,
+            });
+            addedCount++;
+            renderPaperList();
+            continue;
+          } catch (ocrErr) {
+            console.warn(`Canvas OCR failed for "${file.name}":`, ocrErr);
+            // Fall through to direct server fallback if small enough; otherwise record error
+            if (file.size > MAX_SERVER_UPLOAD_BYTES && !["localhost", "127.0.0.1"].includes(window.location.hostname)) {
+              errors.push(ocrErr.message || `Could not OCR "${file.name}".`);
+              continue;
+            }
+          }
+        }
+
+        // Server fallback for small PDFs or local server runs
         const isSmallEnoughForServer = file.size <= MAX_SERVER_UPLOAD_BYTES;
         const isLocalHost = ["localhost", "127.0.0.1"].includes(window.location.hostname);
 
@@ -575,11 +773,11 @@
 
         if (localError) {
           errors.push(
-            `"${file.name}" could not be read in your browser (${formatBytes(file.size)} exceeds the 3.8 MB server fallback limit). Try pasting its text instead.`
+            `"${file.name}" (${formatBytes(file.size)}) could not be read in your browser. It may be corrupted or use an unsupported PDF encoding. Try pasting its text instead.`
           );
         } else {
           errors.push(
-            `"${file.name}" appears to be a scanned image PDF with no selectable text and is larger than 3.8 MB. Try pasting the paper's text or running OCR first.`
+            `"${file.name}" appears to be a scanned image PDF with no readable text. Try pasting the paper's text or abstract instead.`
           );
         }
       }

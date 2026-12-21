@@ -146,6 +146,43 @@ async function extractTextWithGeminiOcr(fileBuffer) {
   return raw;
 }
 
+async function extractTextFromImagesWithGeminiOcr(images) {
+  const ai = getAiClient();
+  const contentBlocks = [];
+
+  for (const img of images) {
+    contentBlocks.push({
+      type: "image",
+      mime_type: img.mimeType,
+      data: img.data,
+    });
+  }
+
+  contentBlocks.push({
+    type: "text",
+    text: 'Extract and transcribe all readable text from these research paper page images in order, verbatim. Preserve headings, authors, year, sections, tables (as plain text), and references. Do NOT summarize, invent, or add commentary. If all images are blank or contain no readable text, respond with exactly "[[NO_READABLE_TEXT]]" and nothing else.',
+  });
+
+  const interaction = await withTimeout(
+    ai.interactions.create({
+      model: MODEL,
+      store: false,
+      generation_config: {
+        thinking_level: "low",
+      },
+      input: contentBlocks,
+    }),
+    OCR_TIMEOUT_MS,
+    "Scanned PDF OCR timed out. Please try a smaller PDF or paste its text instead."
+  );
+
+  const raw = String(interaction?.output_text || "").trim();
+  if (!raw || raw.includes("[[NO_READABLE_TEXT]]")) {
+    return "";
+  }
+  return raw;
+}
+
 function isPasswordError(err) {
   const name = String(err?.name || "");
   const msg = String(err?.message || "");
@@ -563,6 +600,66 @@ app.post("/api/extract-pdfs", (req, res) => {
       warnings: errors,
     });
   });
+});
+
+// OCR rendered page images sent from the browser (enables scanned PDFs up to 1 GB on Vercel)
+app.post("/api/ocr-pages", aiLimiter, async (req, res) => {
+  try {
+    const fileName = String(req.body?.name || "Scanned PDF").slice(0, 160);
+    const totalPages = Math.max(0, Number(req.body?.pages) || 0);
+    const rawImages = Array.isArray(req.body?.images) ? req.body.images : [];
+
+    if (rawImages.length === 0) {
+      return res.status(400).json({ error: "No page images were provided for OCR." });
+    }
+    if (rawImages.length > 12) {
+      return res.status(400).json({ error: "Too many page images in a single OCR request (max 12)." });
+    }
+
+    const allowedTypes = new Set(["image/jpeg", "image/png", "image/webp"]);
+    const images = [];
+    let totalBytes = 0;
+
+    for (const item of rawImages) {
+      const mimeType = String(item?.mimeType || "image/jpeg").toLowerCase();
+      const data = String(item?.data || "").replace(/^data:[^;]+;base64,/, "").trim();
+      if (!allowedTypes.has(mimeType) || !data) {
+        return res.status(400).json({ error: "Invalid image data provided for OCR." });
+      }
+      totalBytes += Math.floor((data.length * 3) / 4);
+      if (totalBytes > 4 * 1024 * 1024) {
+        return res.status(413).json({
+          error: "Rendered OCR page images exceeded the 4 MB request limit.",
+        });
+      }
+      images.push({ mimeType, data });
+    }
+
+    const rawText = await extractTextFromImagesWithGeminiOcr(images);
+    const text = sanitizePaperText(rawText);
+    const nonSpaceLength = text.replace(/\s+/g, "").length;
+
+    if (nonSpaceLength < 30) {
+      return res.status(422).json({
+        error: `"${fileName}" could not be read or appears to contain no readable text. Try pasting the paper's text or abstract instead.`,
+      });
+    }
+
+    return res.json({
+      paper: {
+        name: fileName,
+        source: "pdf",
+        pages: totalPages || images.length,
+        wordCount: text.split(/\s+/).filter(Boolean).length,
+        text,
+        ocr: true,
+      },
+    });
+  } catch (error) {
+    console.error("Error in /api/ocr-pages:", error);
+    const mapped = mapAiError(error);
+    return res.status(mapped.status).json({ error: mapped.message });
+  }
 });
 
 // Compare 2-5 papers and return structured JSON

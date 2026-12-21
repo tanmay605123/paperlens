@@ -15,7 +15,7 @@ A simple, clean, single-page web application that lets students and researchers 
 - **Structured comparison output:** Enforced JSON schema rendered into a responsive, sticky-header comparison table
 - **Export & sharing:** Copy to clipboard, or download formatted **`.docx`** (Word) and **`.txt`** files for both comparisons and literature reviews
 - **Regenerate & UX polish:** Regenerate buttons, loading spinners, clear error messages (oversized/unreadable PDFs, missing/invalid API key, rate limits), **Dark/Light mode toggle**, and full mobile responsiveness
-- **Browser-first PDF reading + OCR fallback:** Extracts PDF text directly in the browser using self-hosted PDF.js (works with large PDFs even on Vercel), with server-side `pdfjs-dist` / `pdf-parse` and Gemini OCR fallbacks for tricky or scanned PDFs
+- **1 GB PDF support + OCR fallback:** Extracts PDF text directly in the browser using self-hosted PDF.js with chunked range streaming (`PDFDataRangeTransport`) for PDFs up to **1 GB** per file even on Vercel, plus automatic Gemini OCR fallback (via compact rendered page images) for scanned PDFs
 - **Fast, reliable comparison:** Uses `gemini-3.5-flash-lite` (`thinking_level: "low"`) with a 55s timeout matching Vercel's 60s limit — no artificial waiting delay
 - **Security built in:**
   - AI API calls happen strictly on the backend using `process.env.API_KEY`
@@ -103,15 +103,16 @@ paperlens/
 3. Deploy — `vercel.json` routes `/api/*` to the Express serverless function (`maxDuration: 60` and bundles `pdf-parse`'s `pdf.js` runtime) and serves `public/` from Vercel's CDN.
 
 > **Upload Limit Note:**
-> - PaperLens extracts text from PDFs **directly in your browser** using self-hosted PDF.js, so large PDFs (well over Vercel's 4.5 MB body limit) work smoothly both locally and on Vercel (trimmed to 120,000 characters per paper before calling the AI model).
-> - If a PDF is a **scanned image-only PDF** (no selectable text), PaperLens automatically falls back to Gemini OCR on the server (up to **3.8 MB** per file on Vercel, **15 MB** locally).
+> - PaperLens supports PDFs up to **1 GB per file** both locally and on Vercel by reading PDFs directly in your browser with chunked range streaming (trimmed to 120,000 characters per paper before calling the AI model).
+> - For **scanned image-only PDFs** of any size up to **1 GB**, PaperLens automatically renders representative pages as compact JPEG images and runs Gemini OCR via `/api/ocr-pages` (staying safely under Vercel's 4.5 MB request limit).
 
 ---
 
 ## API Endpoints
 
 - `GET /api/health` — Returns server status, configured model, and limits (never exposes keys)
-- `POST /api/extract-pdfs` — Server fallback & Gemini OCR endpoint for scanned/image-only PDFs (pass `?ocr=1` to force OCR)
+- `POST /api/extract-pdfs` — Server fallback & Gemini OCR endpoint for small PDFs (pass `?ocr=1` to force OCR)
+- `POST /api/ocr-pages` — Gemini Vision OCR for compact page images rendered in the browser (handles scanned PDFs up to 1 GB on Vercel)
 - `POST /api/compare` — Compares 2–5 papers and returns structured JSON (55s timeout)
 - `POST /api/review` — Generates a formatted literature review in APA or IEEE style
 - `POST /api/export-docx` — Generates and streams a `.docx` file for reviews or comparisons
