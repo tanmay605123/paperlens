@@ -17,16 +17,17 @@ Add these in **Vercel → Project Settings → Environment Variables** (and in l
 
 - `API_KEY` *(existing Gemini key — backend only)*
 - `GEMINI_MODEL` *(optional — defaults to `gemini-3.5-flash-lite`)*
-- `SUPABASE_URL` *(e.g. `https://<project>.supabase.co`)*
-- `SUPABASE_ANON_KEY` *(public anon/publishable key)*
-- `SUPABASE_SERVICE_ROLE_KEY` *(backend only — used exclusively by `POST /api/account/delete`)*
+- `SUPABASE_URL` *(e.g. `https://sbnaeeakyxtnfcqdtwsb.supabase.co`)*
+- `SUPABASE_PUBLISHABLE_KEY` *(public publishable key — also supports legacy `SUPABASE_ANON_KEY`)*
+- `SUPABASE_JWKS_URL` *(e.g. `https://sbnaeeakyxtnfcqdtwsb.supabase.co/auth/v1/.well-known/jwks.json`)*
+- `SUPABASE_SECRET_KEY` *(backend only — used exclusively by `POST /api/account/delete`; also supports legacy `SUPABASE_SERVICE_ROLE_KEY`)*
 - `COOKIE_SECRET` *(optional random string for signing the guest one-time trial cookie)*
 
-> **Security:** Never put `SUPABASE_SERVICE_ROLE_KEY` or `API_KEY` in any frontend file. Only `SUPABASE_URL` and `SUPABASE_ANON_KEY` are served to the browser via `GET /api/config`.
+> **Security:** Never put `SUPABASE_SECRET_KEY` or `API_KEY` in any frontend file. Only `SUPABASE_URL` and `SUPABASE_PUBLISHABLE_KEY` are served to the browser via `GET /api/config`.
 
-## 3. Update the CSP in `vercel.json`
+## 3. CSP in `vercel.json`
 
-Replace `https://<project>.supabase.co` in [vercel.json](vercel.json)'s `Content-Security-Policy` `connect-src` directive with your exact Supabase project URL (keep nothing extra).
+`vercel.json`'s `Content-Security-Policy` `connect-src` directive is already configured for `https://sbnaeeakyxtnfcqdtwsb.supabase.co`.
 
 ## 4. Supabase Auth Settings
 

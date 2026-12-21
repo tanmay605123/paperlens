@@ -9,6 +9,7 @@ import express from "express";
 import rateLimit from "express-rate-limit";
 import multer from "multer";
 import { createClient } from "@supabase/supabase-js";
+import { verifyCredentials, createAdminClient } from "@supabase/server/core";
 import { GoogleGenAI } from "@google/genai";
 import { buildComparisonDocxBuffer, buildReviewDocxBuffer } from "./lib/docxBuilder.js";
 
@@ -42,52 +43,64 @@ const GUEST_TRIAL_SECRET =
     .digest("hex");
 
 let cachedPdfjs = null;
-let cachedSupabaseAuth = null;
 let cachedSupabaseAdmin = null;
 
 function getSupabasePublicConfig() {
   const url = (process.env.SUPABASE_URL || "").trim().replace(/\/+$/, "");
-  const anonKey = (process.env.SUPABASE_ANON_KEY || "").trim();
+  const anonKey = (
+    process.env.SUPABASE_PUBLISHABLE_KEY ||
+    process.env.SUPABASE_ANON_KEY ||
+    ""
+  ).trim();
   const configured = Boolean(
     url &&
       anonKey &&
       !url.includes("your-project-ref") &&
-      anonKey !== "your_supabase_anon_key_here"
+      anonKey !== "your_supabase_anon_key_here" &&
+      anonKey !== "your_supabase_publishable_key_here"
   );
   return { url, anonKey, configured };
 }
 
-function getSupabaseAuthClient() {
-  const { url, anonKey, configured } = getSupabasePublicConfig();
-  if (!configured) return null;
-  if (!cachedSupabaseAuth) {
-    cachedSupabaseAuth = createClient(url, anonKey, {
-      auth: {
-        persistSession: false,
-        autoRefreshToken: false,
-        detectSessionInUrl: false,
-      },
-    });
-  }
-  return cachedSupabaseAuth;
-}
-
 function getSupabaseAdminClient() {
   const { url, configured } = getSupabasePublicConfig();
-  const serviceKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || "").trim();
-  if (!configured || !serviceKey || serviceKey === "your_supabase_service_role_key_here") {
-    return null;
+  if (!configured) return null;
+
+  const secretKey = (process.env.SUPABASE_SECRET_KEY || "").trim();
+  const legacyServiceKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || "").trim();
+
+  if (secretKey && secretKey !== "your_supabase_secret_key_here") {
+    if (!cachedSupabaseAdmin) {
+      try {
+        cachedSupabaseAdmin = createAdminClient();
+      } catch (err) {
+        console.warn("Falling back to supabase-js admin client:", err.message);
+        cachedSupabaseAdmin = createClient(url, secretKey, {
+          auth: {
+            persistSession: false,
+            autoRefreshToken: false,
+            detectSessionInUrl: false,
+          },
+        });
+      }
+    }
+    return cachedSupabaseAdmin;
   }
-  if (!cachedSupabaseAdmin) {
-    cachedSupabaseAdmin = createClient(url, serviceKey, {
-      auth: {
-        persistSession: false,
-        autoRefreshToken: false,
-        detectSessionInUrl: false,
-      },
-    });
+
+  if (legacyServiceKey && legacyServiceKey !== "your_supabase_service_role_key_here") {
+    if (!cachedSupabaseAdmin) {
+      cachedSupabaseAdmin = createClient(url, legacyServiceKey, {
+        auth: {
+          persistSession: false,
+          autoRefreshToken: false,
+          detectSessionInUrl: false,
+        },
+      });
+    }
+    return cachedSupabaseAdmin;
   }
-  return cachedSupabaseAdmin;
+
+  return null;
 }
 
 function parseCookies(req) {
@@ -161,34 +174,51 @@ async function verifyJwtFromRequest(req) {
   const token = extractBearerToken(req);
   if (!token) return { present: false, user: null, error: null };
 
-  const client = getSupabaseAuthClient();
-  if (!client) {
+  const { configured } = getSupabasePublicConfig();
+  if (!configured) {
     return {
       present: true,
       user: null,
       status: 503,
-      error: "Authentication is not configured on the server yet (missing SUPABASE_URL / SUPABASE_ANON_KEY).",
+      error:
+        "Authentication is not configured on the server yet (missing SUPABASE_URL / SUPABASE_PUBLISHABLE_KEY).",
     };
   }
 
   try {
-    const { data, error } = await client.auth.getUser(token);
-    if (error || !data?.user?.id) {
+    // Primary: verify JWT cryptographically via @supabase/server + SUPABASE_JWKS_URL
+    const { data, error } = await verifyCredentials(
+      { token, apikey: null },
+      { auth: "user" }
+    );
+
+    if (!error && data?.userClaims?.id) {
       return {
         present: true,
-        user: null,
-        status: 401,
-        error: "Your session has expired or is invalid. Please log in again.",
+        user: {
+          id: data.userClaims.id,
+          email: data.userClaims.email || data.jwtClaims?.email || "",
+          role: data.userClaims.role || "authenticated",
+        },
+        jwtClaims: data.jwtClaims || null,
+        error: null,
       };
     }
-    return { present: true, user: data.user, error: null };
+
+    console.warn("JWT verification failed:", error?.message || "missing user claims");
+    return {
+      present: true,
+      user: null,
+      status: error?.status || 401,
+      error: "Your session has expired or is invalid. Please log in again.",
+    };
   } catch (err) {
     console.error("Supabase JWT verification error:", err.message);
     return {
       present: true,
       user: null,
-      status: 502,
-      error: "Could not verify your session right now. Please try again.",
+      status: 401,
+      error: "Your session has expired or is invalid. Please log in again.",
     };
   }
 }
@@ -685,13 +715,13 @@ app.get("/api/health", (_req, res) => {
   });
 });
 
-// Delete authenticated user account and all their data (uses backend-only service role key)
+// Delete authenticated user account and all their data (uses backend-only secret key)
 app.post("/api/account/delete", authLimiter, requireAuth, async (req, res) => {
   const admin = getSupabaseAdminClient();
   if (!admin) {
     return res.status(503).json({
       error:
-        "Account deletion is not configured on the server yet. Please ask the administrator to add SUPABASE_SERVICE_ROLE_KEY.",
+        "Account deletion is not configured on the server yet. Please add SUPABASE_SECRET_KEY in your environment variables.",
     });
   }
 

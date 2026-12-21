@@ -872,7 +872,7 @@
       el.dashContent.hidden = false;
       showInlineAlert(
         el.dashAlert,
-        "Supabase is not configured yet. Add SUPABASE_URL and SUPABASE_ANON_KEY to your environment variables and redeploy.",
+        "Supabase is not configured yet. Add SUPABASE_URL and SUPABASE_PUBLISHABLE_KEY to your environment variables and redeploy.",
         "warning"
       );
       return;
