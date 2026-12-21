@@ -879,8 +879,13 @@
     }
 
     const client = await Auth.getClient();
-    const { data } = await client.auth.getSession();
-    const user = data?.session?.user || null;
+    const { session, error: authErr } = await Auth.resolveSession(7000);
+    if (authErr && !session?.user) {
+      window.location.replace(`/login?next=/dashboard&auth_error=${encodeURIComponent(authErr)}`);
+      return;
+    }
+
+    const user = session?.user || null;
 
     if (!user) {
       window.location.replace("/login?next=/dashboard");
@@ -890,6 +895,17 @@
     state.client = client;
     state.user = user;
     state.profile = await Auth.fetchProfile(user);
+
+    // Ensure Google/OAuth users or pre-trigger users always have a profiles row
+    if (!state.profile) {
+      const fallbackName = Auth.getDisplayName(user, "");
+      try {
+        await client
+          .from("profiles")
+          .upsert({ id: user.id, full_name: fallbackName.slice(0, 120) }, { onConflict: "id" });
+      } catch {}
+      state.profile = { id: user.id, full_name: fallbackName };
+    }
 
     const displayName = Auth.getDisplayName(user, state.profile?.full_name);
     el.welcomeHeading.textContent = `Welcome back, ${displayName}!`;

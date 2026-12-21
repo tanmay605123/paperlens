@@ -77,7 +77,12 @@
   }
 
   async function redirectIfSignedIn() {
-    const session = await Auth.getSession();
+    const { session, error } = await Auth.resolveSession(6000);
+    if (error) {
+      showAlert("authAlert", Auth.friendlyAuthError(error, "Sign-in failed. Please try again."));
+      Auth.cleanAuthParamsFromUrl();
+      return false;
+    }
     if (session?.user) {
       const nextUrl = await Auth.safeNextUrl("/dashboard");
       window.location.replace(nextUrl);
@@ -159,6 +164,11 @@
         // Enforce email verification before first login: sign out if session was created unexpectedly
         if (data?.session && !data?.user?.email_confirmed_at) {
           await client.auth.signOut().catch(() => {});
+        } else if (data?.session && data?.user?.email_confirmed_at) {
+          // If email is already confirmed (e.g., auto-confirm enabled), send directly to dashboard
+          const nextUrl = await Auth.safeNextUrl("/dashboard");
+          window.location.href = nextUrl;
+          return;
         }
 
         form.reset();
@@ -187,7 +197,11 @@
     await ensureConfiguredBanner();
 
     const params = new URLSearchParams(window.location.search);
-    if (params.get("verified") === "1") {
+    const urlError = Auth.getAuthErrorFromUrl();
+    if (urlError) {
+      showAlert("authAlert", Auth.friendlyAuthError(urlError, "Sign-in failed. Please try again."));
+      Auth.cleanAuthParamsFromUrl();
+    } else if (params.get("verified") === "1") {
       showAlert("authAlert", "Email verified! You can now log in to your PaperLens account.", "success");
     } else if (params.get("reset") === "1") {
       showAlert("authAlert", "Your password has been updated. Please log in with your new password.", "success");

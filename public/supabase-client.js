@@ -9,6 +9,7 @@
 
   let configPromise = null;
   let clientPromise = null;
+  let resolvePromise = null;
 
   function fetchConfig() {
     if (!configPromise) {
@@ -142,8 +143,12 @@
     ) {
       return "Network error. Please check your internet connection and try again.";
     }
-    if (msg.includes("provider is not enabled") || msg.includes("unsupported provider")) {
-      return "Google sign-in is not enabled yet. Please sign up or log in with email and password.";
+    if (
+      msg.includes("provider is not enabled") ||
+      msg.includes("unsupported provider") ||
+      (msg.includes("provider") && msg.includes("disabled"))
+    ) {
+      return "Google sign-in is not enabled yet in Supabase Authentication → Providers → Google. Please use email and password for now.";
     }
     if (msg.includes("same password") || msg.includes("different from the old password")) {
       return "Please choose a new password that is different from your current password.";
@@ -191,6 +196,125 @@
     }
   }
 
+  function hasAuthCallbackInUrl() {
+    const search = window.location.search || "";
+    const hash = window.location.hash || "";
+    return (
+      /[?&](code|token_hash|type)=/.test(search) ||
+      /[#&](access_token|refresh_token|type=recovery)=?/.test(hash)
+    );
+  }
+
+  function getAuthErrorFromUrl() {
+    const readParams = (raw) => {
+      try {
+        return new URLSearchParams(raw);
+      } catch {
+        return new URLSearchParams();
+      }
+    };
+    const sp = readParams(window.location.search || "");
+    const hp = readParams((window.location.hash || "").replace(/^#/, ""));
+    const rawDesc =
+      sp.get("error_description") ||
+      hp.get("error_description") ||
+      sp.get("auth_error") ||
+      sp.get("error") ||
+      hp.get("error") ||
+      "";
+    if (!rawDesc) return "";
+    return rawDesc.replace(/\+/g, " ").trim();
+  }
+
+  function cleanAuthParamsFromUrl() {
+    try {
+      const url = new URL(window.location.href);
+      ["code", "state", "error", "error_code", "error_description", "auth_error"].forEach((k) =>
+        url.searchParams.delete(k)
+      );
+      if (/[#&](access_token|refresh_token|expires_in|expires_at|token_type|error|error_code|error_description)=/.test(url.hash || "")) {
+        url.hash = "";
+      }
+      window.history.replaceState({}, document.title, url.pathname + url.search + url.hash);
+    } catch {}
+  }
+
+  // Wait safely for Supabase's automatic PKCE / hash URL session exchange to complete
+  // (shared promise so concurrent callers never race or double-exchange a single-use code).
+  async function resolveSession(timeoutMs = 6000) {
+    if (resolvePromise) return resolvePromise;
+
+    resolvePromise = (async () => {
+      const client = await getClient();
+      if (!client) return { session: null, error: null };
+
+      const urlErr = getAuthErrorFromUrl();
+      if (urlErr) {
+        return { session: null, error: urlErr };
+      }
+
+      const hadCallback = hasAuthCallbackInUrl();
+      if (!hadCallback) {
+        const session = await getSession();
+        return { session, error: null };
+      }
+
+      // Active OAuth / email verification callback: wait for detectSessionInUrl exchange
+      return await new Promise((resolve) => {
+        let settled = false;
+        let timer = null;
+        let subscription = null;
+
+        const finish = (session, errMsg = null) => {
+          if (settled) return;
+          settled = true;
+          if (timer) clearTimeout(timer);
+          if (subscription) subscription.unsubscribe();
+          if (session) cleanAuthParamsFromUrl();
+          resolve({ session, error: errMsg });
+        };
+
+        const { data: listener } = client.auth.onAuthStateChange((event, session) => {
+          if ((event === "SIGNED_IN" || event === "INITIAL_SESSION" || event === "TOKEN_REFRESHED") && session) {
+            finish(session, null);
+          }
+        });
+        subscription = listener?.subscription || null;
+
+        client.auth
+          .getSession()
+          .then(({ data, error }) => {
+            if (error) {
+              finish(null, error.message);
+            } else if (data?.session) {
+              finish(data.session, null);
+            }
+          })
+          .catch(() => {});
+
+        timer = setTimeout(async () => {
+          const { data } = await client.auth.getSession().catch(() => ({ data: null }));
+          if (data?.session) {
+            finish(data.session, null);
+          } else {
+            const lateErr = getAuthErrorFromUrl();
+            finish(
+              null,
+              lateErr || "Sign-in could not be completed. Please try logging in again."
+            );
+          }
+        }, timeoutMs);
+      });
+    })();
+
+    try {
+      return await resolvePromise;
+    } finally {
+      // Allow future calls (e.g. after signOut or token refresh) to re-check cleanly
+      resolvePromise = null;
+    }
+  }
+
   async function safeNextUrl(defaultUrl = "/dashboard") {
     try {
       const params = new URLSearchParams(window.location.search);
@@ -208,7 +332,8 @@
     if (!container) return null;
 
     const configured = await isConfigured();
-    const session = configured ? await getSession() : null;
+    const resolved = configured ? await resolveSession(6000) : { session: null };
+    const session = resolved.session;
     const user = session?.user || null;
 
     container.textContent = "";
@@ -334,9 +459,28 @@
   }
 
   // Listen for auth state changes across tabs (only when configured)
-  function initThemeAndHeader() {
+  async function initThemeAndHeader() {
     bindThemeToggle();
     bindPasswordToggles();
+
+    // If an OAuth callback (e.g., Google) lands on "/" instead of "/dashboard",
+    // finish exchanging the PKCE code and send the user straight to their dashboard.
+    const path = window.location.pathname || "/";
+    if (path === "/" && (hasAuthCallbackInUrl() || getAuthErrorFromUrl())) {
+      const configured = await isConfigured();
+      if (configured) {
+        const { session, error } = await resolveSession(6000);
+        if (session?.user) {
+          window.location.replace("/dashboard");
+          return;
+        }
+        if (error) {
+          window.location.replace(`/login?auth_error=${encodeURIComponent(error)}`);
+          return;
+        }
+      }
+    }
+
     if (document.getElementById("headerAuth")) {
       renderHeaderAuth("headerAuth");
     }
@@ -347,6 +491,10 @@
     isConfigured,
     getClient,
     getSession,
+    resolveSession,
+    hasAuthCallbackInUrl,
+    getAuthErrorFromUrl,
+    cleanAuthParamsFromUrl,
     getUser,
     getAccessToken,
     authFetch,
