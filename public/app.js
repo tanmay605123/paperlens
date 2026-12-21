@@ -801,8 +801,7 @@
       } else {
         const ta = document.createElement("textarea");
         ta.value = text;
-        ta.style.position = "fixed";
-        ta.style.opacity = "0";
+        ta.className = "clipboard-fallback";
         document.body.appendChild(ta);
         ta.select();
         document.execCommand("copy");

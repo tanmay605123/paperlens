@@ -3,28 +3,75 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>PaperLens – Research Paper Comparison &amp; Literature Review Generator</title>
-  <meta name="description" content="Upload or paste 2–5 research papers to get a side-by-side comparison and an auto-generated literature review with grounded citations." />
+  <title>PaperLens – Research Paper Comparison Tool</title>
+  <meta
+    name="description"
+    content="Compare 2–5 research papers side by side and generate a grounded literature review with APA or IEEE citations. Free, fast, and exportable to Word or TXT."
+  />
+  <link rel="canonical" href="https://paperlens-one.vercel.app/" />
+
+  <!-- Favicons & App Icons -->
+  <link rel="icon" href="/favicon.ico" sizes="any" />
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+
+  <!-- Open Graph / Social Preview -->
+  <meta property="og:title" content="PaperLens – Research Paper Comparison Tool" />
+  <meta
+    property="og:description"
+    content="Compare 2–5 research papers side by side and generate a grounded literature review with APA or IEEE citations. Free, fast, and exportable to Word or TXT."
+  />
+  <meta property="og:type" content="website" />
+  <meta property="og:url" content="https://paperlens-one.vercel.app/" />
+  <meta property="og:image" content="https://paperlens-one.vercel.app/og-image.png" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta property="og:image:alt" content="PaperLens – Compare research papers side by side in seconds" />
+  <meta property="og:site_name" content="PaperLens" />
+
+  <!-- Twitter Card -->
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="PaperLens – Research Paper Comparison Tool" />
+  <meta
+    name="twitter:description"
+    content="Compare 2–5 research papers side by side and generate a grounded literature review with APA or IEEE citations."
+  />
+  <meta name="twitter:image" content="https://paperlens-one.vercel.app/og-image.png" />
+  <meta name="twitter:image:alt" content="PaperLens – Compare research papers side by side in seconds" />
+
+  <!-- Structured Data (WebApplication Schema) -->
+  <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "WebApplication",
+      "name": "PaperLens",
+      "description": "Compare 2–5 research papers side by side and generate a grounded literature review with APA or IEEE citations. Free, fast, and exportable to Word or TXT.",
+      "url": "https://paperlens-one.vercel.app/",
+      "applicationCategory": "EducationalApplication",
+      "operatingSystem": "All",
+      "offers": {
+        "@type": "Offer",
+        "price": "0",
+        "priceCurrency": "USD"
+      }
+    }
+  </script>
+
+  <!-- Google Fonts with preconnect & display=swap -->
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
+
   <link rel="stylesheet" href="/styles.css" />
-  <script>
-    // Apply saved theme immediately to avoid flash of wrong theme
-    (function () {
-      try {
-        var saved = localStorage.getItem("paperlens-theme");
-        var prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
-        document.documentElement.setAttribute("data-theme", saved || (prefersDark ? "dark" : "light"));
-      } catch (e) {}
-    })();
-  </script>
+  <script src="/theme-init.js"></script>
 </head>
 <body>
+  <a href="#main" class="skip-link">Skip to main content</a>
+
   <!-- Header -->
   <header class="site-header">
     <div class="container header-inner">
-      <a href="#top" class="brand" id="brandHome" aria-label="PaperLens Home">
+      <a href="#main" class="brand" id="brandHome" aria-label="PaperLens Home">
         <span class="brand-mark" aria-hidden="true">
           <svg width="22" height="22" viewBox="0 0 24 24" fill="none">
             <rect x="4" y="3" width="12" height="16" rx="2.5" stroke="currentColor" stroke-width="2" />
@@ -58,7 +105,7 @@
     </div>
   </header>
 
-  <main id="top" class="container main-content">
+  <main id="main" class="container main-content" tabindex="-1">
     <!-- Brief Hero Intro -->
     <section class="hero">
       <h1>Compare research papers in seconds.</h1>
@@ -115,7 +162,7 @@
     </div>
 
     <!-- Global Loading Card -->
-    <div class="loading-banner card" id="loadingBanner" hidden aria-live="polite">
+    <div class="loading-banner card" id="loadingBanner" hidden aria-live="polite" role="status">
       <div class="spinner" aria-hidden="true"></div>
       <div>
         <div class="loading-title" id="loadingTitle">Analyzing papers...</div>
@@ -171,6 +218,15 @@
 
         <!-- PDF Upload Panel -->
         <div id="panelPdf" role="tabpanel" aria-labelledby="tabPdf" class="tab-panel">
+          <label for="fileInput" class="sr-only">Upload PDF research papers</label>
+          <input
+            type="file"
+            id="fileInput"
+            class="sr-only"
+            accept=".pdf,application/pdf"
+            aria-label="Upload PDF research papers"
+            multiple
+          />
           <div
             class="dropzone"
             id="dropzone"
@@ -178,13 +234,6 @@
             role="button"
             aria-label="Drop PDF files here or press Enter to browse"
           >
-            <input
-              type="file"
-              id="fileInput"
-              accept=".pdf,application/pdf"
-              multiple
-              hidden
-            />
             <div class="dropzone-icon" aria-hidden="true">
               <svg width="32" height="32" viewBox="0 0 24 24" fill="none">
                 <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
@@ -194,7 +243,7 @@
             </div>
             <p class="dropzone-title">Drag &amp; drop PDF papers here</p>
             <p class="dropzone-subtitle">or <span class="link-text">browse from your device</span></p>
-            <p class="dropzone-hint">PDF only • Max 1 GB per file • Up to 5 papers</p>
+            <p class="dropzone-hint">PDF only • Max 1 GB per file locally (4.5 MB on Vercel) • Up to 5 papers</p>
           </div>
         </div>
 
@@ -252,7 +301,7 @@
     <!-- ============================================================ -->
     <!-- STEP 2: COMPARISON RESULTS                                   -->
     <!-- ============================================================ -->
-    <section id="step2Section" class="step-section" aria-labelledby="compareHeading" hidden>
+    <section id="step2Section" class="step-section" aria-labelledby="compareHeading" aria-live="polite" hidden>
       <div class="section-topbar">
         <div>
           <h2 id="compareHeading">2. Side-by-Side Comparison</h2>
@@ -331,7 +380,7 @@
     <!-- ============================================================ -->
     <!-- STEP 3: LITERATURE REVIEW                                    -->
     <!-- ============================================================ -->
-    <section id="step3Section" class="step-section" aria-labelledby="reviewHeading" hidden>
+    <section id="step3Section" class="step-section" aria-labelledby="reviewHeading" aria-live="polite" hidden>
       <div class="section-topbar">
         <div>
           <h2 id="reviewHeading">3. Literature Review Generator</h2>
@@ -382,7 +431,7 @@
       </div>
 
       <!-- Review Output Card -->
-      <div class="card review-card" id="reviewOutputCard" hidden>
+      <div class="card review-card" id="reviewOutputCard" aria-live="polite" hidden>
         <div class="review-toolbar">
           <div class="review-meta" id="reviewMeta"></div>
           <div class="action-group">
@@ -413,5 +462,6 @@
   <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
 
   <script src="/app.js"></script>
+  <script defer src="/_vercel/insights/script.js"></script>
 </body>
 </html>

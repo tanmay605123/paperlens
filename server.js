@@ -34,11 +34,13 @@ const MAX_CHARS_PER_PAPER = 120000;
 // Trust Vercel / reverse-proxy headers so express-rate-limit identifies real client IPs
 app.set("trust proxy", 1);
 
-// Basic security headers
+// Basic security headers (mirror vercel.json for local runs)
 app.use((req, res, next) => {
   res.setHeader("X-Content-Type-Options", "nosniff");
   res.setHeader("X-Frame-Options", "DENY");
-  res.setHeader("Referrer-Policy", "no-referrer");
+  res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+  res.setHeader("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
+  res.setHeader("Cross-Origin-Opener-Policy", "same-origin");
   next();
 });
 
