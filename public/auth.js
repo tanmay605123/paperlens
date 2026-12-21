@@ -134,54 +134,31 @@
         return;
       }
 
-      const client = await Auth.getClient();
-      if (!client) {
-        showAlert("authAlert", "Supabase is not configured yet.", "warning");
-        return;
-      }
-
       submitting = true;
       setButtonLoading(submitBtn, true, "Creating account...", "Create account");
 
       try {
-        const { data, error } = await client.auth.signUp({
-          email,
-          password,
-          options: {
-            data: { full_name: fullName },
-            emailRedirectTo: `${window.location.origin}/login?verified=1`,
-          },
+        const res = await fetch("/api/auth/signup", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ fullName, email, password }),
         });
-
-        if (error) throw error;
-
-        // Supabase returns identities: [] if the email is already registered (when email confirm is on)
-        if (data?.user && Array.isArray(data.user.identities) && data.user.identities.length === 0) {
-          showAlert("authAlert", "An account with this email is already registered. Try logging in instead.");
-          return;
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(data?.error || "Could not create your account. Please try again.");
         }
 
-        // Enforce email verification before first login: sign out if session was created unexpectedly
-        if (data?.session && !data?.user?.email_confirmed_at) {
-          await client.auth.signOut().catch(() => {});
-        } else if (data?.session && data?.user?.email_confirmed_at) {
-          // If email is already confirmed (e.g., auto-confirm enabled), send directly to dashboard
+        if (data?.session?.access_token) {
+          Auth.saveSession(data.session);
           const nextUrl = await Auth.safeNextUrl("/dashboard");
           window.location.href = nextUrl;
           return;
         }
 
         form.reset();
-        const meter = document.getElementById("passwordStrength");
-        if (meter) meter.setAttribute("data-level", "empty");
-        const bar = meter?.querySelector(".strength-fill");
-        if (bar) bar.style.width = "0%";
-        const strengthLabel = document.getElementById("passwordStrengthLabel");
-        if (strengthLabel) strengthLabel.textContent = "";
-
         showAlert(
           "authAlert",
-          `Account created! We sent a verification link to ${email}. Please verify your email before logging in.`,
+          data?.message || "Account created! Please log in to continue.",
           "success"
         );
       } catch (err) {
@@ -237,28 +214,24 @@
         return;
       }
 
-      const client = await Auth.getClient();
-      if (!client) {
-        showAlert("authAlert", "Supabase is not configured yet.", "warning");
-        return;
-      }
-
       submitting = true;
       setButtonLoading(submitBtn, true, "Logging in...", "Log in");
 
       try {
-        const { data, error } = await client.auth.signInWithPassword({ email, password });
-        if (error) throw error;
-
-        if (!data?.user?.email_confirmed_at) {
-          await client.auth.signOut().catch(() => {});
-          showAlert(
-            "authAlert",
-            "Please verify your email address before your first login. Check your inbox (and spam folder) for the link."
-          );
-          return;
+        const res = await fetch("/api/auth/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ email, password }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(data?.error || "Incorrect email or password. Please try again.");
+        }
+        if (!data?.session?.access_token) {
+          throw new Error("Could not establish session. Please try again.");
         }
 
+        Auth.saveSession(data.session);
         const nextUrl = await Auth.safeNextUrl("/dashboard");
         window.location.href = nextUrl;
       } catch (err) {
@@ -290,25 +263,25 @@
         return;
       }
 
-      const client = await Auth.getClient();
-      if (!client) {
-        showAlert("authAlert", "Supabase is not configured yet.", "warning");
-        return;
-      }
-
       submitting = true;
       setButtonLoading(submitBtn, true, "Sending reset link...", "Send reset link");
 
       try {
-        const { error } = await client.auth.resetPasswordForEmail(email, {
-          redirectTo: `${window.location.origin}/reset-password`,
+        const res = await fetch("/api/auth/forgot-password", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ email }),
         });
-        if (error) throw error;
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(data?.error || "Could not send reset email. Please try again.");
+        }
 
         form.reset();
         showAlert(
           "authAlert",
-          `If an account exists for ${email}, we sent a password reset link. Please check your inbox and spam folder.`,
+          data?.message ||
+            `If an account exists for ${email}, we sent a password reset link. Please check your inbox and spam folder.`,
           "success"
         );
       } catch (err) {
@@ -389,11 +362,17 @@
       setButtonLoading(submitBtn, true, "Updating password...", "Update password");
 
       try {
-        const { error } = await client.auth.updateUser({ password: newPassword });
-        if (error) throw error;
+        const res = await Auth.authFetch("/api/auth/update-password", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ password: newPassword }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(data?.error || "Could not update your password. Please try again.");
+        }
 
-        await client.auth.signOut().catch(() => {});
-        window.location.href = "/login?reset=1";
+        await Auth.signOut("/login?reset=1");
       } catch (err) {
         showAlert("authAlert", Auth.friendlyAuthError(err, "Could not update your password. Please try again."));
       } finally {

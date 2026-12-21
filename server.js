@@ -9,7 +9,7 @@ import express from "express";
 import rateLimit from "express-rate-limit";
 import multer from "multer";
 import { createClient } from "@supabase/supabase-js";
-import { verifyCredentials, createAdminClient } from "@supabase/server/core";
+import { verifyCredentials, createAdminClient, createContextClient } from "@supabase/server/core";
 import { GoogleGenAI } from "@google/genai";
 import { buildComparisonDocxBuffer, buildReviewDocxBuffer } from "./lib/docxBuilder.js";
 
@@ -319,6 +319,48 @@ async function verifyJwtFromRequest(req) {
   }
 }
 
+function getSupabaseUserClient(token) {
+  const { url, anonKey, configured } = getSupabasePublicConfig();
+  if (!configured) return null;
+  if (token) {
+    try {
+      return createContextClient({ auth: { token } });
+    } catch {
+      return createClient(url, anonKey, {
+        auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
+        global: { headers: { Authorization: `Bearer ${token}` } },
+      });
+    }
+  }
+  try {
+    return createContextClient();
+  } catch {
+    return createClient(url, anonKey, {
+      auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
+    });
+  }
+}
+
+function isValidEmailAddress(email) {
+  return /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(String(email || "").trim());
+}
+
+function formatSessionResponse(session, user) {
+  return {
+    access_token: session.access_token,
+    refresh_token: session.refresh_token,
+    expires_at: session.expires_at,
+    expires_in: session.expires_in,
+    token_type: session.token_type || "bearer",
+    user: {
+      id: user.id,
+      email: user.email,
+      user_metadata: user.user_metadata || {},
+      email_confirmed_at: user.email_confirmed_at || null,
+    },
+  };
+}
+
 // Strict auth middleware — requires a valid verified Supabase JWT
 async function requireAuth(req, res, next) {
   const result = await verifyJwtFromRequest(req);
@@ -335,6 +377,7 @@ async function requireAuth(req, res, next) {
     });
   }
   req.user = result.user;
+  req.accessToken = extractBearerToken(req);
   return next();
 }
 
@@ -584,7 +627,7 @@ const aiLimiter = rateLimit({
 
 const authLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  limit: 10,
+  limit: 25,
   standardHeaders: "draft-7",
   legacyHeaders: false,
   message: {
@@ -822,6 +865,428 @@ app.get("/api/health", (_req, res) => {
       maxPapers: MAX_PAPERS,
     },
   });
+});
+
+// ============================================================================
+// Same-origin Auth & Database Proxy Routes
+// Routes manual signup/login/dashboard traffic through PaperLens's own origin
+// so browser ad-blockers, CORS quirks, or ISP blocks on *.supabase.co never
+// cause "Network error" failures. All DB queries still enforce Postgres RLS
+// via the caller's verified Supabase JWT.
+// ============================================================================
+
+app.post("/api/auth/signup", authLimiter, async (req, res) => {
+  const admin = getSupabaseAdminClient();
+  const anon = getSupabaseUserClient();
+  if (!admin || !anon) {
+    return res.status(503).json({
+      error: "Accounts are not configured on the server yet.",
+    });
+  }
+
+  const fullName = String(req.body?.fullName || "").trim().slice(0, 120);
+  const email = String(req.body?.email || "").trim().toLowerCase();
+  const password = String(req.body?.password || "");
+
+  if (fullName.length < 2) {
+    return res.status(400).json({ error: "Please enter your full name (at least 2 characters)." });
+  }
+  if (!isValidEmailAddress(email)) {
+    return res.status(400).json({ error: "Please enter a valid email address." });
+  }
+  if (password.length < 8) {
+    return res.status(400).json({ error: "Password must be at least 8 characters long." });
+  }
+
+  try {
+    const { data: created, error: createErr } = await admin.auth.admin.createUser({
+      email,
+      password,
+      email_confirm: true,
+      user_metadata: { full_name: fullName },
+    });
+
+    if (createErr) {
+      const msg = String(createErr.message || "").toLowerCase();
+      if (msg.includes("already") || msg.includes("exists") || msg.includes("duplicate")) {
+        return res.status(409).json({
+          error: "An account with this email is already registered. Try logging in instead.",
+        });
+      }
+      return res.status(400).json({
+        error: createErr.message || "Could not create your account. Please try again.",
+      });
+    }
+
+    const userId = created?.user?.id;
+    if (userId) {
+      await admin
+        .from("profiles")
+        .upsert({ id: userId, full_name: fullName }, { onConflict: "id" });
+    }
+
+    // Sign in immediately so the user redirects straight to their dashboard
+    const { data: signInData, error: signInErr } = await anon.auth.signInWithPassword({
+      email,
+      password,
+    });
+    if (signInErr || !signInData?.session || !signInData?.user) {
+      return res.status(201).json({
+        ok: true,
+        needsLogin: true,
+        message: "Account created! Please log in to continue.",
+      });
+    }
+
+    return res.status(201).json({
+      ok: true,
+      session: formatSessionResponse(signInData.session, signInData.user),
+    });
+  } catch (err) {
+    console.error("Error in /api/auth/signup:", err.message);
+    return res.status(502).json({
+      error: "Could not reach the authentication service. Please try again.",
+    });
+  }
+});
+
+app.post("/api/auth/login", authLimiter, async (req, res) => {
+  const anon = getSupabaseUserClient();
+  if (!anon) {
+    return res.status(503).json({
+      error: "Accounts are not configured on the server yet.",
+    });
+  }
+
+  const email = String(req.body?.email || "").trim().toLowerCase();
+  const password = String(req.body?.password || "");
+
+  if (!isValidEmailAddress(email)) {
+    return res.status(400).json({ error: "Please enter a valid email address." });
+  }
+  if (!password) {
+    return res.status(400).json({ error: "Please enter your password." });
+  }
+
+  try {
+    const { data, error } = await anon.auth.signInWithPassword({ email, password });
+    if (error || !data?.session || !data?.user) {
+      const msg = String(error?.message || "").toLowerCase();
+      if (msg.includes("invalid login credentials")) {
+        return res.status(401).json({
+          error: "Incorrect email or password. Please check your details and try again.",
+        });
+      }
+      if (msg.includes("email not confirmed")) {
+        return res.status(403).json({
+          error: "Please verify your email address before logging in.",
+        });
+      }
+      return res.status(401).json({
+        error: error?.message || "Could not log in. Please check your credentials.",
+      });
+    }
+
+    return res.json({
+      ok: true,
+      session: formatSessionResponse(data.session, data.user),
+    });
+  } catch (err) {
+    console.error("Error in /api/auth/login:", err.message);
+    return res.status(502).json({
+      error: "Could not reach the authentication service. Please try again.",
+    });
+  }
+});
+
+app.post("/api/auth/refresh", authLimiter, async (req, res) => {
+  const anon = getSupabaseUserClient();
+  if (!anon) {
+    return res.status(503).json({ error: "Accounts are not configured on the server yet." });
+  }
+
+  const refreshToken = String(req.body?.refresh_token || "").trim();
+  if (!refreshToken) {
+    return res.status(400).json({ error: "Missing refresh token." });
+  }
+
+  try {
+    const { data, error } = await anon.auth.refreshSession({ refresh_token: refreshToken });
+    if (error || !data?.session || !data?.user) {
+      return res.status(401).json({ error: "Session expired. Please log in again." });
+    }
+    return res.json({
+      ok: true,
+      session: formatSessionResponse(data.session, data.user),
+    });
+  } catch {
+    return res.status(401).json({ error: "Could not refresh session. Please log in again." });
+  }
+});
+
+app.post("/api/auth/forgot-password", authLimiter, async (req, res) => {
+  const anon = getSupabaseUserClient();
+  if (!anon) {
+    return res.status(503).json({ error: "Accounts are not configured on the server yet." });
+  }
+
+  const email = String(req.body?.email || "").trim().toLowerCase();
+  if (!isValidEmailAddress(email)) {
+    return res.status(400).json({ error: "Please enter a valid email address." });
+  }
+
+  try {
+    const proto = String(req.headers["x-forwarded-proto"] || req.protocol || "https").split(",")[0];
+    const host = String(req.headers["x-forwarded-host"] || req.get("host") || "paperlens-one.vercel.app");
+    const redirectTo = `${proto}://${host}/reset-password`;
+
+    const { error } = await anon.auth.resetPasswordForEmail(email, { redirectTo });
+    if (error) {
+      const msg = String(error.message || "").toLowerCase();
+      if (msg.includes("rate limit")) {
+        return res.status(429).json({
+          error: "Too many reset emails requested. Please wait a few minutes and try again.",
+        });
+      }
+      return res.status(400).json({ error: error.message || "Could not send reset link." });
+    }
+
+    return res.json({
+      ok: true,
+      message: `If an account exists for ${email}, we sent a password reset link. Please check your inbox and spam folder.`,
+    });
+  } catch (err) {
+    console.error("Error in /api/auth/forgot-password:", err.message);
+    return res.status(502).json({
+      error: "Could not reach the authentication service. Please try again.",
+    });
+  }
+});
+
+app.post("/api/auth/update-password", authLimiter, requireAuth, async (req, res) => {
+  const admin = getSupabaseAdminClient();
+  if (!admin) {
+    return res.status(503).json({ error: "Password update is not configured on the server yet." });
+  }
+
+  const newPassword = String(req.body?.password || "");
+  if (newPassword.length < 8) {
+    return res.status(400).json({ error: "Password must be at least 8 characters long." });
+  }
+
+  try {
+    const { error } = await admin.auth.admin.updateUserById(req.user.id, {
+      password: newPassword,
+    });
+    if (error) {
+      return res.status(400).json({ error: error.message || "Could not update password." });
+    }
+    return res.json({ ok: true });
+  } catch (err) {
+    console.error("Error in /api/auth/update-password:", err.message);
+    return res.status(502).json({ error: "Could not update password right now." });
+  }
+});
+
+// Profile (RLS-scoped to verified JWT user)
+app.get("/api/profile", requireAuth, async (req, res) => {
+  const db = getSupabaseUserClient(req.accessToken);
+  if (!db) return res.status(503).json({ error: "Database is not configured." });
+
+  try {
+    const { data, error } = await db
+      .from("profiles")
+      .select("id, full_name, created_at")
+      .eq("id", req.user.id)
+      .maybeSingle();
+
+    if (error) {
+      return res.status(500).json({ error: "Could not load your profile." });
+    }
+    return res.json({ profile: data || null });
+  } catch {
+    return res.status(502).json({ error: "Could not reach database." });
+  }
+});
+
+app.patch("/api/profile", requireAuth, async (req, res) => {
+  const db = getSupabaseUserClient(req.accessToken);
+  const admin = getSupabaseAdminClient();
+  if (!db) return res.status(503).json({ error: "Database is not configured." });
+
+  const fullName = String(req.body?.full_name || "").trim().slice(0, 120);
+  if (fullName.length < 2) {
+    return res.status(400).json({ error: "Please enter a name with at least 2 characters." });
+  }
+
+  try {
+    const { data, error } = await db
+      .from("profiles")
+      .upsert({ id: req.user.id, full_name: fullName }, { onConflict: "id" })
+      .select("id, full_name, created_at")
+      .single();
+
+    if (error) {
+      return res.status(500).json({ error: "Could not update your profile." });
+    }
+    if (admin) {
+      await admin.auth.admin.updateUserById(req.user.id, {
+        user_metadata: { full_name: fullName },
+      }).catch(() => {});
+    }
+    return res.json({ profile: data });
+  } catch {
+    return res.status(502).json({ error: "Could not reach database." });
+  }
+});
+
+// Comparisons CRUD (strictly RLS-scoped via verified JWT user)
+app.get("/api/comparisons", requireAuth, async (req, res) => {
+  const db = getSupabaseUserClient(req.accessToken);
+  if (!db) return res.status(503).json({ error: "Database is not configured." });
+
+  const sort = req.query?.sort === "oldest" ? "oldest" : "newest";
+  const offset = Math.max(0, Number(req.query?.offset) || 0);
+  const limit = Math.min(50, Math.max(1, Number(req.query?.limit) || 10));
+
+  try {
+    const { data, error, count } = await db
+      .from("comparisons")
+      .select("id, title, paper_names, comparison_result, literature_review, citation_style, created_at", {
+        count: "exact",
+      })
+      .order("created_at", { ascending: sort === "oldest" })
+      .range(offset, offset + limit - 1);
+
+    if (error) {
+      return res.status(500).json({ error: "Could not load comparison history." });
+    }
+
+    // Lightweight stats query
+    const { data: namesRows } = await db.from("comparisons").select("paper_names, created_at").order("created_at", { ascending: false });
+    const totalPapers = Array.isArray(namesRows)
+      ? namesRows.reduce((sum, r) => sum + (Array.isArray(r.paper_names) ? r.paper_names.length : 0), 0)
+      : 0;
+    const latestActivity = Array.isArray(namesRows) && namesRows.length > 0 ? namesRows[0].created_at : null;
+
+    return res.json({
+      items: data || [],
+      totalCount: typeof count === "number" ? count : (data || []).length,
+      totalPapers,
+      latestActivity,
+    });
+  } catch {
+    return res.status(502).json({ error: "Could not reach database." });
+  }
+});
+
+app.post("/api/comparisons", requireAuth, async (req, res) => {
+  const db = getSupabaseUserClient(req.accessToken);
+  if (!db) return res.status(503).json({ error: "Database is not configured." });
+
+  const title = String(req.body?.title || "Paper Comparison").trim().slice(0, 200) || "Paper Comparison";
+  const paperNames = Array.isArray(req.body?.paper_names)
+    ? req.body.paper_names.map((n) => String(n || "").slice(0, 200)).filter(Boolean).slice(0, 10)
+    : [];
+  const comparisonResult = req.body?.comparison_result;
+  if (!comparisonResult || typeof comparisonResult !== "object") {
+    return res.status(400).json({ error: "Invalid comparison data." });
+  }
+  const literatureReview = req.body?.literature_review ? String(req.body.literature_review) : null;
+  const rawCite = String(req.body?.citation_style || "").toUpperCase();
+  const citationStyle = rawCite === "APA" || rawCite === "IEEE" ? rawCite : null;
+
+  try {
+    const { data, error } = await db
+      .from("comparisons")
+      .insert({
+        user_id: req.user.id,
+        title,
+        paper_names: paperNames,
+        comparison_result: comparisonResult,
+        literature_review: literatureReview,
+        citation_style: citationStyle,
+      })
+      .select("id, title, created_at")
+      .single();
+
+    if (error) {
+      return res.status(500).json({ error: "Could not save comparison." });
+    }
+    return res.status(201).json({ comparison: data });
+  } catch {
+    return res.status(502).json({ error: "Could not reach database." });
+  }
+});
+
+app.patch("/api/comparisons/:id", requireAuth, async (req, res) => {
+  const db = getSupabaseUserClient(req.accessToken);
+  if (!db) return res.status(503).json({ error: "Database is not configured." });
+
+  const id = String(req.params.id || "").trim();
+  if (!/^[0-9a-f-]{36}$/i.test(id)) {
+    return res.status(400).json({ error: "Invalid comparison ID." });
+  }
+
+  const update = {};
+  if (typeof req.body?.title === "string") {
+    const t = req.body.title.trim().slice(0, 200);
+    if (!t) return res.status(400).json({ error: "Title cannot be empty." });
+    update.title = t;
+  }
+  if (Array.isArray(req.body?.paper_names)) {
+    update.paper_names = req.body.paper_names.map((n) => String(n || "").slice(0, 200)).filter(Boolean).slice(0, 10);
+  }
+  if (req.body?.comparison_result && typeof req.body.comparison_result === "object") {
+    update.comparison_result = req.body.comparison_result;
+  }
+  if (typeof req.body?.literature_review === "string") {
+    update.literature_review = req.body.literature_review;
+  }
+  if (req.body?.citation_style) {
+    const cs = String(req.body.citation_style).toUpperCase();
+    if (cs === "APA" || cs === "IEEE") update.citation_style = cs;
+  }
+
+  if (Object.keys(update).length === 0) {
+    return res.status(400).json({ error: "No valid fields to update." });
+  }
+
+  try {
+    const { data, error } = await db
+      .from("comparisons")
+      .update(update)
+      .eq("id", id)
+      .select("id, title, literature_review, citation_style")
+      .single();
+
+    if (error || !data) {
+      return res.status(404).json({ error: "Comparison not found or access denied." });
+    }
+    return res.json({ comparison: data });
+  } catch {
+    return res.status(502).json({ error: "Could not reach database." });
+  }
+});
+
+app.delete("/api/comparisons/:id", requireAuth, async (req, res) => {
+  const db = getSupabaseUserClient(req.accessToken);
+  if (!db) return res.status(503).json({ error: "Database is not configured." });
+
+  const id = String(req.params.id || "").trim();
+  if (!/^[0-9a-f-]{36}$/i.test(id)) {
+    return res.status(400).json({ error: "Invalid comparison ID." });
+  }
+
+  try {
+    const { error } = await db.from("comparisons").delete().eq("id", id);
+    if (error) {
+      return res.status(500).json({ error: "Could not delete comparison." });
+    }
+    return res.json({ ok: true });
+  } catch {
+    return res.status(502).json({ error: "Could not reach database." });
+  }
 });
 
 // Delete authenticated user account and all their data (uses backend-only secret key)

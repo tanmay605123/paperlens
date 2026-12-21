@@ -309,48 +309,41 @@
   el.tabHistory.addEventListener("click", () => switchTab("history"));
   el.tabSettings.addEventListener("click", () => switchTab("settings"));
 
-  // Stats & Last comparison summary
+  // Stats & Last comparison summary (via same-origin /api/comparisons)
   async function loadStatsAndLatest() {
-    const { data, error, count } = await state.client
-      .from("comparisons")
-      .select("id, title, paper_names, comparison_result, literature_review, citation_style, created_at", {
-        count: "exact",
-      })
-      .order("created_at", { ascending: false })
-      .limit(1);
+    try {
+      const res = await Auth.authFetch("/api/comparisons?sort=newest&offset=0&limit=1", {
+        cache: "no-store",
+      });
+      if (!res.ok) {
+        showInlineAlert(el.dashAlert, "Could not load your saved comparisons right now.");
+        return;
+      }
+      const data = await res.json();
+      state.totalCount = Number(data?.totalCount || 0);
+      el.statTotal.textContent = String(state.totalCount);
+      el.statPapers.textContent = String(data?.totalPapers || 0);
 
-    if (error) {
+      const latest = Array.isArray(data?.items) && data.items.length > 0 ? data.items[0] : null;
+      if (latest) {
+        el.statLastDate.textContent = formatDate(data?.latestActivity || latest.created_at);
+        el.lastCompTitle.textContent = latest.title;
+        const paperNames = Array.isArray(latest.paper_names) ? latest.paper_names.join(", ") : "";
+        el.lastCompMeta.textContent = `${formatDate(latest.created_at)}${paperNames ? ` • ${paperNames}` : ""}`;
+        el.lastCompPreview.textContent =
+          latest.comparison_result?.similaritiesAndDifferences || "Click Open to inspect the full comparison table.";
+        el.lastComparisonCard.hidden = false;
+        el.openLastCompBtn.onclick = () => openComparisonModal(latest);
+      } else {
+        el.statLastDate.textContent = "—";
+        el.lastComparisonCard.hidden = true;
+      }
+    } catch {
       showInlineAlert(el.dashAlert, "Could not load your saved comparisons right now.");
-      return;
-    }
-
-    state.totalCount = count || 0;
-    el.statTotal.textContent = String(state.totalCount);
-
-    // Fetch just paper_names for accurate papers-analysed count
-    const { data: namesRows } = await state.client.from("comparisons").select("paper_names");
-    const totalPapers = Array.isArray(namesRows)
-      ? namesRows.reduce((sum, r) => sum + (Array.isArray(r.paper_names) ? r.paper_names.length : 0), 0)
-      : 0;
-    el.statPapers.textContent = String(totalPapers);
-
-    const latest = Array.isArray(data) && data.length > 0 ? data[0] : null;
-    if (latest) {
-      el.statLastDate.textContent = formatDate(latest.created_at);
-      el.lastCompTitle.textContent = latest.title;
-      const paperNames = Array.isArray(latest.paper_names) ? latest.paper_names.join(", ") : "";
-      el.lastCompMeta.textContent = `${formatDate(latest.created_at)}${paperNames ? ` • ${paperNames}` : ""}`;
-      el.lastCompPreview.textContent =
-        latest.comparison_result?.similaritiesAndDifferences || "Click Open to inspect the full comparison table.";
-      el.lastComparisonCard.hidden = false;
-      el.openLastCompBtn.onclick = () => openComparisonModal(latest);
-    } else {
-      el.statLastDate.textContent = "—";
-      el.lastComparisonCard.hidden = true;
     }
   }
 
-  // Paginated history fetch
+  // Paginated history fetch (via same-origin /api/comparisons)
   async function loadHistory({ reset = false } = {}) {
     clearInlineAlert(el.dashAlert);
     if (reset) {
@@ -358,25 +351,26 @@
       state.allItems = [];
     }
 
-    const ascending = state.sort === "oldest";
     el.loadMoreBtn.disabled = true;
     el.loadMoreBtn.textContent = "Loading...";
 
     try {
-      let query = state.client
-        .from("comparisons")
-        .select("id, title, paper_names, comparison_result, literature_review, citation_style, created_at", {
-          count: "exact",
-        })
-        .order("created_at", { ascending })
-        .range(state.offset, state.offset + PAGE_SIZE - 1);
+      const qs = new URLSearchParams({
+        sort: state.sort,
+        offset: String(state.offset),
+        limit: String(PAGE_SIZE),
+      });
+      const res = await Auth.authFetch(`/api/comparisons?${qs.toString()}`, {
+        cache: "no-store",
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data?.error || "Could not load comparison history.");
+      }
 
-      const { data, error, count } = await query;
-      if (error) throw error;
-
-      const rows = Array.isArray(data) ? data : [];
+      const rows = Array.isArray(data?.items) ? data.items : [];
       state.allItems = reset ? rows : [...state.allItems, ...rows];
-      state.totalCount = typeof count === "number" ? count : state.allItems.length;
+      state.totalCount = typeof data?.totalCount === "number" ? data.totalCount : state.allItems.length;
       state.offset = state.allItems.length;
       state.hasMore = state.allItems.length < state.totalCount;
 
@@ -694,11 +688,13 @@
     el.confirmRenameBtn.disabled = true;
     el.confirmRenameBtn.textContent = "Saving...";
     try {
-      const { error } = await state.client
-        .from("comparisons")
-        .update({ title: newTitle })
-        .eq("id", state.renameTarget.id);
-      if (error) throw error;
+      const res = await Auth.authFetch(`/api/comparisons/${encodeURIComponent(state.renameTarget.id)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title: newTitle }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data?.error || "Could not rename comparison.");
 
       state.renameTarget.title = newTitle;
       closeModal(el.renameModal);
@@ -731,8 +727,11 @@
     el.confirmDeleteCompBtn.textContent = "Deleting...";
     try {
       const id = state.deleteTarget.id;
-      const { error } = await state.client.from("comparisons").delete().eq("id", id);
-      if (error) throw error;
+      const res = await Auth.authFetch(`/api/comparisons/${encodeURIComponent(id)}`, {
+        method: "DELETE",
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data?.error || "Could not delete comparison.");
 
       state.allItems = state.allItems.filter((i) => i.id !== id);
       state.totalCount = Math.max(0, state.totalCount - 1);
@@ -773,12 +772,14 @@
     el.saveNameBtn.disabled = true;
     el.saveNameBtn.textContent = "Saving...";
     try {
-      const { error: profErr } = await state.client
-        .from("profiles")
-        .upsert({ id: state.user.id, full_name: fullName }, { onConflict: "id" });
-      if (profErr) throw profErr;
+      const res = await Auth.authFetch("/api/profile", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ full_name: fullName }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data?.error || "Could not update your name.");
 
-      await state.client.auth.updateUser({ data: { full_name: fullName } }).catch(() => {});
       state.profile = { ...(state.profile || {}), full_name: fullName };
       el.welcomeHeading.textContent = `Welcome back, ${fullName}!`;
       await Auth.renderHeaderAuth("headerAuth");
@@ -810,8 +811,13 @@
     el.savePasswordBtn.disabled = true;
     el.savePasswordBtn.textContent = "Updating...";
     try {
-      const { error } = await state.client.auth.updateUser({ password: pw });
-      if (error) throw error;
+      const res = await Auth.authFetch("/api/auth/update-password", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ password: pw }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data?.error || "Could not update your password.");
       el.changePasswordForm.reset();
       showInlineAlert(el.passwordAlert, "Password updated successfully.", "success");
     } catch (err) {
@@ -854,8 +860,7 @@
         throw new Error(data?.error || "Could not delete your account right now.");
       }
 
-      await state.client.auth.signOut().catch(() => {});
-      window.location.href = "/login?deleted=1";
+      await Auth.signOut("/login?deleted=1");
     } catch (err) {
       showInlineAlert(el.deleteAccountAlert, err.message || "Could not delete your account.");
     } finally {
@@ -878,7 +883,6 @@
       return;
     }
 
-    const client = await Auth.getClient();
     const { session, error: authErr } = await Auth.resolveSession(7000);
     if (authErr && !session?.user) {
       window.location.replace(`/login?next=/dashboard&auth_error=${encodeURIComponent(authErr)}`);
@@ -892,17 +896,18 @@
       return;
     }
 
-    state.client = client;
     state.user = user;
     state.profile = await Auth.fetchProfile(user);
 
-    // Ensure Google/OAuth users or pre-trigger users always have a profiles row
+    // Ensure Google/OAuth users or pre-trigger users always have a profiles row via same-origin API
     if (!state.profile) {
       const fallbackName = Auth.getDisplayName(user, "");
       try {
-        await client
-          .from("profiles")
-          .upsert({ id: user.id, full_name: fallbackName.slice(0, 120) }, { onConflict: "id" });
+        await Auth.authFetch("/api/profile", {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ full_name: fallbackName.slice(0, 120) }),
+        });
       } catch {}
       state.profile = { id: user.id, full_name: fallbackName };
     }

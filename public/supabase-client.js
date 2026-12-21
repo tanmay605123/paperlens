@@ -7,9 +7,59 @@
 (() => {
   "use strict";
 
+  const SESSION_STORAGE_KEY = "paperlens-session";
+
   let configPromise = null;
   let clientPromise = null;
   let resolvePromise = null;
+
+  function readStoredSession() {
+    try {
+      const raw = localStorage.getItem(SESSION_STORAGE_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (!parsed || !parsed.access_token || !parsed.user?.id) return null;
+      return parsed;
+    } catch {
+      return null;
+    }
+  }
+
+  function saveStoredSession(session) {
+    if (!session || !session.access_token || !session.user?.id) return;
+    try {
+      localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(session));
+    } catch {}
+  }
+
+  function clearStoredSession() {
+    try {
+      localStorage.removeItem(SESSION_STORAGE_KEY);
+    } catch {}
+  }
+
+  async function refreshStoredSession(stored) {
+    if (!stored?.refresh_token) return null;
+    try {
+      const res = await fetch("/api/auth/refresh", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ refresh_token: stored.refresh_token }),
+      });
+      if (!res.ok) {
+        clearStoredSession();
+        return null;
+      }
+      const data = await res.json();
+      if (data?.session?.access_token) {
+        saveStoredSession(data.session);
+        return data.session;
+      }
+      return null;
+    } catch {
+      return stored;
+    }
+  }
 
   function fetchConfig() {
     if (!configPromise) {
@@ -50,12 +100,27 @@
   }
 
   async function getSession() {
+    // 1. Check locally stored session (used by same-origin /api/auth/* & synced from Google OAuth)
+    const stored = readStoredSession();
+    if (stored) {
+      const nowSec = Math.floor(Date.now() / 1000);
+      const expiresAt = Number(stored.expires_at || 0);
+      if (expiresAt && expiresAt - nowSec < 60) {
+        const refreshed = await refreshStoredSession(stored);
+        if (refreshed) return refreshed;
+      } else {
+        return stored;
+      }
+    }
+
+    // 2. Fallback to Supabase browser client session (e.g., after Google OAuth redirect)
     const client = await getClient();
     if (!client) return null;
     try {
       const { data, error } = await client.auth.getSession();
-      if (error) return null;
-      return data?.session || null;
+      if (error || !data?.session) return null;
+      saveStoredSession(data.session);
+      return data.session;
     } catch {
       return null;
     }
@@ -81,6 +146,7 @@
   }
 
   async function signOut(redirectTo = "/") {
+    clearStoredSession();
     const client = await getClient();
     if (client) {
       await client.auth.signOut().catch(() => {});
@@ -181,16 +247,12 @@
   }
 
   async function fetchProfile(user) {
-    const client = await getClient();
-    if (!client || !user?.id) return null;
+    if (!user?.id) return null;
     try {
-      const { data, error } = await client
-        .from("profiles")
-        .select("id, full_name, created_at")
-        .eq("id", user.id)
-        .maybeSingle();
-      if (error) return null;
-      return data || null;
+      const res = await authFetch("/api/profile", { cache: "no-store" });
+      if (!res.ok) return null;
+      const data = await res.json();
+      return data?.profile || null;
     } catch {
       return null;
     }
@@ -270,7 +332,10 @@
           settled = true;
           if (timer) clearTimeout(timer);
           if (subscription) subscription.unsubscribe();
-          if (session) cleanAuthParamsFromUrl();
+          if (session) {
+            saveStoredSession(session);
+            cleanAuthParamsFromUrl();
+          }
           resolve({ session, error: errMsg });
         };
 
@@ -491,6 +556,8 @@
     isConfigured,
     getClient,
     getSession,
+    saveSession: saveStoredSession,
+    clearSession: clearStoredSession,
     resolveSession,
     hasAuthCallbackInUrl,
     getAuthErrorFromUrl,

@@ -551,15 +551,12 @@
     }
 
     if (el.guestPromptBanner) el.guestPromptBanner.hidden = true;
-    const client = await Auth.getClient();
-    if (!client) return;
 
     state.saving = true;
     showSaveStatus("Saving to your dashboard...", { showRetry: false, showDashboard: false });
 
     try {
       const payload = {
-        user_id: session.user.id,
         title: buildComparisonTitle(),
         paper_names: state.papers.map((p) => p.name),
         comparison_result: state.comparison,
@@ -579,25 +576,31 @@
           updatePayload.literature_review = payload.literature_review;
           updatePayload.citation_style = payload.citation_style;
         }
-        const { error } = await client
-          .from("comparisons")
-          .update(updatePayload)
-          .eq("id", state.savedComparisonId);
-        if (error) throw error;
+        const res = await authedFetch(`/api/comparisons/${encodeURIComponent(state.savedComparisonId)}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(updatePayload),
+        });
+        if (!res.ok) {
+          throw new Error(await readApiError(res, "Could not update saved comparison."));
+        }
       } else {
-        const { data, error } = await client
-          .from("comparisons")
-          .insert(payload)
-          .select("id")
-          .single();
-        if (error) throw error;
-        state.savedComparisonId = data?.id || null;
+        const res = await authedFetch("/api/comparisons", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        if (!res.ok) {
+          throw new Error(await readApiError(res, "Could not save comparison."));
+        }
+        const data = await safeReadJson(res);
+        state.savedComparisonId = data?.comparison?.id || null;
       }
 
       showSaveStatus("Saved to your dashboard.", { showDashboard: true, showRetry: false });
       showToast("Saved to your dashboard");
     } catch (err) {
-      console.error("Failed to save comparison to Supabase:", err);
+      console.error("Failed to save comparison:", err);
       showSaveStatus("Could not save automatically to your dashboard.", {
         showRetry: true,
         showDashboard: false,
