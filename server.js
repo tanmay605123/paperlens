@@ -24,7 +24,103 @@ const pdfParse = require("pdf-parse/lib/pdf-parse.js");
 
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
-const MODEL = process.env.GEMINI_MODEL || "gemini-3.5-flash-lite";
+const MODEL = (process.env.GEMINI_MODEL || "gemini-3.5-flash-lite").trim();
+const DEFAULT_FALLBACK_MODELS = [
+  "gemini-flash-lite-latest",
+  "gemini-3-flash-preview",
+  "gemini-3.5-flash",
+];
+const FALLBACK_MODELS = (
+  process.env.GEMINI_FALLBACK_MODELS
+    ? process.env.GEMINI_FALLBACK_MODELS.split(",").map((m) => m.trim()).filter(Boolean)
+    : DEFAULT_FALLBACK_MODELS
+);
+const MODEL_CANDIDATES = [...new Set([MODEL, ...FALLBACK_MODELS])];
+
+function isRetryableAiError(err) {
+  const status = Number(err?.status || err?.statusCode || 0);
+  const msg = String(err?.message || "");
+  if (status === 401 || status === 403) return false;
+  if ([429, 500, 502, 503, 504].includes(status)) return true;
+  if (err?.name === "AbortError") return true;
+  return /high demand|unavailable|overloaded|try again later|temporarily|rate limit|resource_exhausted|quota|internal error|timed out|fetch failed|econnreset/i.test(
+    msg
+  );
+}
+
+function isHighDemandError(err) {
+  const status = Number(err?.status || err?.statusCode || 0);
+  const msg = String(err?.message || "");
+  return status === 503 || /503|high demand|unavailable|overloaded/i.test(msg);
+}
+
+function sleepMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function createInteractionWithFallback(
+  ai,
+  requestOptions,
+  { totalTimeoutMs = 55000, perAttemptTimeoutMs = 24000, timeoutMessage = "The AI request timed out. Please click Regenerate to try again." } = {}
+) {
+  const deadline = Date.now() + totalTimeoutMs;
+  let lastError = null;
+
+  for (let i = 0; i < MODEL_CANDIDATES.length; i++) {
+    const model = MODEL_CANDIDATES[i];
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 1500) break;
+
+    const attemptTimeout = Math.max(4000, Math.min(remainingMs - 500, perAttemptTimeoutMs));
+    try {
+      const interaction = await withTimeout(
+        ai.interactions.create({
+          ...requestOptions,
+          model,
+        }),
+        attemptTimeout,
+        timeoutMessage
+      );
+      if (i > 0) {
+        console.info(`Gemini fallback succeeded with model: ${model}`);
+      }
+      return { interaction, model };
+    } catch (err) {
+      lastError = err;
+      const retryable = isRetryableAiError(err);
+      console.warn(
+        `Gemini call failed for model ${model} (${err?.status || err?.name || "ERR"}): ${String(err?.message || "").slice(0, 160)}`
+      );
+      if (!retryable) {
+        throw err;
+      }
+      // Small backoff before trying the next model
+      if (i < MODEL_CANDIDATES.length - 1 && deadline - Date.now() > 5000) {
+        await sleepMs(400 + Math.floor(Math.random() * 250));
+      }
+    }
+  }
+
+  // One final quick retry on the primary model if enough time remains
+  if (deadline - Date.now() > 10000 && lastError && isRetryableAiError(lastError)) {
+    try {
+      await sleepMs(900);
+      const interaction = await withTimeout(
+        ai.interactions.create({
+          ...requestOptions,
+          model: MODEL,
+        }),
+        Math.max(4000, deadline - Date.now() - 500),
+        timeoutMessage
+      );
+      return { interaction, model: MODEL };
+    } catch (err) {
+      lastError = err;
+    }
+  }
+
+  throw lastError || new Error(timeoutMessage);
+}
 const COMPARE_TIMEOUT_MS = 55 * 1000; // fit within Vercel's 60s maxDuration
 const REVIEW_TIMEOUT_MS = 55 * 1000;
 const OCR_TIMEOUT_MS = 50 * 1000;
@@ -356,9 +452,9 @@ async function extractTextWithPdfJs(pdfBytes) {
 
 async function extractTextWithGeminiOcr(fileBuffer) {
   const ai = getAiClient();
-  const interaction = await withTimeout(
-    ai.interactions.create({
-      model: MODEL,
+  const { interaction } = await createInteractionWithFallback(
+    ai,
+    {
       store: false,
       generation_config: {
         thinking_level: "low",
@@ -374,9 +470,12 @@ async function extractTextWithGeminiOcr(fileBuffer) {
           text: 'Extract and transcribe all readable text from this research paper PDF verbatim, preserving headings, authors, year, sections, tables (as plain text), and references. Do NOT summarize, invent, or add commentary. If the PDF is blank or contains no readable text at all, respond with exactly "[[NO_READABLE_TEXT]]" and nothing else.',
         },
       ],
-    }),
-    OCR_TIMEOUT_MS,
-    "PDF OCR timed out. Please try a smaller PDF or paste its text instead."
+    },
+    {
+      totalTimeoutMs: OCR_TIMEOUT_MS,
+      perAttemptTimeoutMs: 22000,
+      timeoutMessage: "PDF OCR timed out. Please try a smaller PDF or paste its text instead.",
+    }
   );
 
   const raw = String(interaction?.output_text || "").trim();
@@ -403,17 +502,20 @@ async function extractTextFromImagesWithGeminiOcr(images) {
     text: 'Extract and transcribe all readable text from these research paper page images in order, verbatim. Preserve headings, authors, year, sections, tables (as plain text), and references. Do NOT summarize, invent, or add commentary. If all images are blank or contain no readable text, respond with exactly "[[NO_READABLE_TEXT]]" and nothing else.',
   });
 
-  const interaction = await withTimeout(
-    ai.interactions.create({
-      model: MODEL,
+  const { interaction } = await createInteractionWithFallback(
+    ai,
+    {
       store: false,
       generation_config: {
         thinking_level: "low",
       },
       input: contentBlocks,
-    }),
-    OCR_TIMEOUT_MS,
-    "Scanned PDF OCR timed out. Please try a smaller PDF or paste its text instead."
+    },
+    {
+      totalTimeoutMs: OCR_TIMEOUT_MS,
+      perAttemptTimeoutMs: 22000,
+      timeoutMessage: "Scanned PDF OCR timed out. Please try a smaller PDF or paste its text instead.",
+    }
   );
 
   const raw = String(interaction?.output_text || "").trim();
@@ -666,6 +768,13 @@ function mapAiError(error) {
     return {
       status: 429,
       message: "The AI API rate limit or quota has been exceeded. Please wait a moment and try again.",
+    };
+  }
+  if (isHighDemandError(error)) {
+    return {
+      status: 503,
+      message:
+        "The AI service is temporarily experiencing high demand. We automatically tried backup models—please wait a few seconds and click Regenerate.",
     };
   }
   if (/timed out|aborted|aborterror/i.test(msg) || error?.name === "AbortError") {
@@ -1001,9 +1110,9 @@ Return the result strictly matching the requested JSON schema.
 ${formatPapersForPrompt(papers)}
 `.trim();
 
-    const interaction = await withTimeout(
-      ai.interactions.create({
-        model: MODEL,
+    const { interaction, model: modelUsed } = await createInteractionWithFallback(
+      ai,
+      {
         store: false,
         system_instruction: `${BASE_GROUNDING_RULES}\nYou MUST respond with valid JSON matching the provided schema.`,
         input: prompt,
@@ -1015,9 +1124,13 @@ ${formatPapersForPrompt(papers)}
           mime_type: "application/json",
           schema: COMPARISON_SCHEMA,
         },
-      }),
-      COMPARE_TIMEOUT_MS,
-      "Comparison timed out after 55 seconds. Try fewer papers or shorter pasted excerpts, then click Regenerate."
+      },
+      {
+        totalTimeoutMs: COMPARE_TIMEOUT_MS,
+        perAttemptTimeoutMs: 22000,
+        timeoutMessage:
+          "Comparison timed out after 55 seconds. Try fewer papers or shorter pasted excerpts, then click Regenerate.",
+      }
     );
 
     const rawText = interaction.output_text || "";
@@ -1077,6 +1190,7 @@ ${formatPapersForPrompt(papers)}
         similaritiesAndDifferences: String(parsed?.similaritiesAndDifferences || "Not mentioned"),
         researchGap: String(parsed?.researchGap || "Not mentioned"),
       },
+      model: modelUsed,
       authenticated: Boolean(req.user),
       guestTrialUsed: Boolean(req.isGuest),
       durationMs: Date.now() - startTime,
@@ -1167,18 +1281,22 @@ PAPERS:
 ${formatPapersForPrompt(papers)}
 `.trim();
 
-    const interaction = await withTimeout(
-      ai.interactions.create({
-        model: MODEL,
+    const { interaction, model: modelUsed } = await createInteractionWithFallback(
+      ai,
+      {
         store: false,
         system_instruction: BASE_GROUNDING_RULES,
         generation_config: {
           thinking_level: "low",
         },
         input: prompt,
-      }),
-      REVIEW_TIMEOUT_MS,
-      "Literature review generation timed out after 55 seconds. Please try a shorter length or click Regenerate."
+      },
+      {
+        totalTimeoutMs: REVIEW_TIMEOUT_MS,
+        perAttemptTimeoutMs: 24000,
+        timeoutMessage:
+          "Literature review generation timed out after 55 seconds. Please try a shorter length or click Regenerate.",
+      }
     );
 
     const reviewText = String(interaction.output_text || "").trim();
@@ -1196,6 +1314,7 @@ ${formatPapersForPrompt(papers)}
         tone,
         paperCount: papers.length,
         wordCount: reviewText.split(/\s+/).filter(Boolean).length,
+        model: modelUsed,
       },
     });
   } catch (error) {
