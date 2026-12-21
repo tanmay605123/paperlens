@@ -70,6 +70,10 @@ revoke all on table public.comparisons from anon;
 grant select, insert, update, delete on table public.profiles to authenticated;
 grant select, insert, update, delete on table public.comparisons to authenticated;
 
+-- Allow backend secret / service_role key (used solely by POST /api/account/delete)
+grant all on table public.profiles to service_role;
+grant all on table public.comparisons to service_role;
+
 -- 4. Row Level Security (RLS)
 -- ----------------------------------------------------------------------------
 
