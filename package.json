@@ -10,6 +10,7 @@
   },
   "dependencies": {
     "@google/genai": "^2.3.0",
+    "@supabase/supabase-js": "2.120.1",
     "docx": "^9.5.1",
     "dotenv": "^16.4.7",
     "express": "^5.1.0",

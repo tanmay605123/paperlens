@@ -35,6 +35,8 @@
     comparison: null,
     reviewText: "",
     reviewMeta: null,
+    savedComparisonId: null,
+    saving: false,
     options: {
       length: "medium",
       citationStyle: "APA",
@@ -64,6 +66,11 @@
     loadingBanner: document.getElementById("loadingBanner"),
     loadingTitle: document.getElementById("loadingTitle"),
     loadingSubtitle: document.getElementById("loadingSubtitle"),
+    saveStatusBar: document.getElementById("saveStatusBar"),
+    saveStatusText: document.getElementById("saveStatusText"),
+    retrySaveBtn: document.getElementById("retrySaveBtn"),
+    viewInDashboardBtn: document.getElementById("viewInDashboardBtn"),
+    guestPromptBanner: document.getElementById("guestPromptBanner"),
 
     // Step 1
     tabPdf: document.getElementById("tabPdf"),
@@ -112,23 +119,28 @@
   // ========================================================================
   // Theme Handling
   // ========================================================================
-  function syncThemeLabel() {
-    const isDark = document.documentElement.getAttribute("data-theme") === "dark";
-    el.themeLabel.textContent = isDark ? "Light" : "Dark";
-    el.themeToggle.setAttribute("aria-label", isDark ? "Switch to light mode" : "Switch to dark mode");
-  }
+  // Theme handling (delegated to shared PaperLensAuth helper if loaded)
+  if (window.PaperLensAuth && typeof window.PaperLensAuth.bindThemeToggle === "function") {
+    // Already bound by supabase-client.js
+  } else {
+    function syncThemeLabel() {
+      const isDark = document.documentElement.getAttribute("data-theme") === "dark";
+      el.themeLabel.textContent = isDark ? "Light" : "Dark";
+      el.themeToggle.setAttribute("aria-label", isDark ? "Switch to light mode" : "Switch to dark mode");
+    }
 
-  el.themeToggle.addEventListener("click", () => {
-    const current = document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "light";
-    const next = current === "dark" ? "light" : "dark";
-    document.documentElement.setAttribute("data-theme", next);
-    try {
-      localStorage.setItem("paperlens-theme", next);
-    } catch {}
+    el.themeToggle.addEventListener("click", () => {
+      const current = document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "light";
+      const next = current === "dark" ? "light" : "dark";
+      document.documentElement.setAttribute("data-theme", next);
+      try {
+        localStorage.setItem("paperlens-theme", next);
+      } catch {}
+      syncThemeLabel();
+    });
+
     syncThemeLabel();
-  });
-
-  syncThemeLabel();
+  }
 
   // ========================================================================
   // Notifications & Loading
@@ -488,8 +500,122 @@
     return images;
   }
 
+  async function authedFetch(url, options) {
+    if (window.PaperLensAuth && typeof window.PaperLensAuth.authFetch === "function") {
+      return window.PaperLensAuth.authFetch(url, options);
+    }
+    return fetch(url, options);
+  }
+
+  function buildComparisonTitle() {
+    const titles = (state.comparison?.papers || [])
+      .map((p) => String(p?.title || "").trim())
+      .filter((t) => t && !/^not mentioned\.?$/i.test(t));
+
+    if (titles.length >= 2) {
+      return `${titles[0].slice(0, 60)} vs ${titles[1].slice(0, 60)}`.slice(0, 180);
+    }
+    const names = state.papers.map((p) => p.name.replace(/\.pdf$/i, "")).filter(Boolean);
+    if (names.length >= 2) {
+      return `${names[0].slice(0, 60)} vs ${names[1].slice(0, 60)}`.slice(0, 180);
+    }
+    return `Comparison of ${state.papers.length} papers`;
+  }
+
+  function showSaveStatus(message, { showRetry = false, showDashboard = false, isError = false } = {}) {
+    if (!el.saveStatusBar) return;
+    el.saveStatusBar.classList.toggle("is-error", isError);
+    el.saveStatusText.textContent = message;
+    el.retrySaveBtn.hidden = !showRetry;
+    el.viewInDashboardBtn.hidden = !showDashboard;
+    el.saveStatusBar.hidden = false;
+  }
+
+  function hideSaveStatus() {
+    if (el.saveStatusBar) el.saveStatusBar.hidden = true;
+  }
+
+  async function saveComparisonToSupabase({ includeReview = false } = {}) {
+    const Auth = window.PaperLensAuth;
+    if (!Auth || !state.comparison || state.saving) return;
+
+    const configured = await Auth.isConfigured();
+    if (!configured) return;
+
+    const session = await Auth.getSession();
+    if (!session?.user?.id) {
+      // Guest user — show friendly signup CTA instead of saving
+      if (el.guestPromptBanner) el.guestPromptBanner.hidden = false;
+      hideSaveStatus();
+      return;
+    }
+
+    if (el.guestPromptBanner) el.guestPromptBanner.hidden = true;
+    const client = await Auth.getClient();
+    if (!client) return;
+
+    state.saving = true;
+    showSaveStatus("Saving to your dashboard...", { showRetry: false, showDashboard: false });
+
+    try {
+      const payload = {
+        user_id: session.user.id,
+        title: buildComparisonTitle(),
+        paper_names: state.papers.map((p) => p.name),
+        comparison_result: state.comparison,
+        literature_review: includeReview || state.reviewText ? state.reviewText : null,
+        citation_style:
+          includeReview || state.reviewText
+            ? String(state.reviewMeta?.citationStyle || state.options.citationStyle || "APA").toUpperCase()
+            : null,
+      };
+
+      if (state.savedComparisonId) {
+        const updatePayload = {
+          comparison_result: state.comparison,
+          paper_names: payload.paper_names,
+        };
+        if (payload.literature_review !== null) {
+          updatePayload.literature_review = payload.literature_review;
+          updatePayload.citation_style = payload.citation_style;
+        }
+        const { error } = await client
+          .from("comparisons")
+          .update(updatePayload)
+          .eq("id", state.savedComparisonId);
+        if (error) throw error;
+      } else {
+        const { data, error } = await client
+          .from("comparisons")
+          .insert(payload)
+          .select("id")
+          .single();
+        if (error) throw error;
+        state.savedComparisonId = data?.id || null;
+      }
+
+      showSaveStatus("Saved to your dashboard.", { showDashboard: true, showRetry: false });
+      showToast("Saved to your dashboard");
+    } catch (err) {
+      console.error("Failed to save comparison to Supabase:", err);
+      showSaveStatus("Could not save automatically to your dashboard.", {
+        showRetry: true,
+        showDashboard: false,
+        isError: true,
+      });
+    } finally {
+      state.saving = false;
+    }
+  }
+
+  if (el.retrySaveBtn) {
+    el.retrySaveBtn.addEventListener("click", () => {
+      saveComparisonToSupabase({ includeReview: Boolean(state.reviewText) });
+    });
+  }
+
   async function ocrImagesOnServer(file, pages, images) {
-    const response = await fetch("/api/ocr-pages", {
+    const response = await authedFetch("/api/ocr-pages", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -881,7 +1007,7 @@
     );
 
     try {
-      const response = await fetch("/api/compare", {
+      const response = await authedFetch("/api/compare", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -890,7 +1016,11 @@
       });
 
       if (!response.ok) {
-        throw new Error(await readApiError(response, "Failed to compare papers. Please try again."));
+        const errText = await readApiError(response, "Failed to compare papers. Please try again.");
+        if (response.status === 401 || response.status === 403) {
+          if (el.guestPromptBanner) el.guestPromptBanner.hidden = false;
+        }
+        throw new Error(errText);
       }
 
       const data = await safeReadJson(response);
@@ -899,9 +1029,20 @@
       }
 
       state.comparison = data.comparison;
+      state.savedComparisonId = null;
+      state.reviewText = "";
+      state.reviewMeta = null;
       renderComparison(data.comparison);
       state.step = 2;
       updateStepUI();
+
+      // Auto-save for signed-in users, or show signup prompt for guests
+      if (data.authenticated) {
+        await saveComparisonToSupabase({ includeReview: false });
+      } else {
+        hideSaveStatus();
+        if (el.guestPromptBanner) el.guestPromptBanner.hidden = false;
+      }
     } catch (err) {
       showError(err.message || "An error occurred while comparing papers.");
     } finally {
@@ -1037,7 +1178,7 @@
     );
 
     try {
-      const response = await fetch("/api/review", {
+      const response = await authedFetch("/api/review", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -1064,6 +1205,8 @@
       el.generateReviewBtnText.textContent = "Regenerate Literature Review";
       updateStepUI();
       el.reviewOutputCard.scrollIntoView({ behavior: "smooth", block: "start" });
+
+      await saveComparisonToSupabase({ includeReview: true });
     } catch (err) {
       showError(err.message || "An error occurred while generating the literature review.");
     } finally {
@@ -1243,7 +1386,7 @@
   async function exportDocx(payload, filename) {
     clearError();
     try {
-      const response = await fetch("/api/export-docx", {
+      const response = await authedFetch("/api/export-docx", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),

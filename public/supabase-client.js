@@ -1,0 +1,372 @@
+/* ==========================================================================
+   PaperLens – Shared Supabase Client & Auth Utilities
+   Loads public config from /api/config (URL + anon key only).
+   Never puts service role key or AI API key in frontend code.
+   ========================================================================== */
+
+(() => {
+  "use strict";
+
+  let configPromise = null;
+  let clientPromise = null;
+
+  function fetchConfig() {
+    if (!configPromise) {
+      configPromise = fetch("/api/config", { cache: "no-store" })
+        .then((res) => (res.ok ? res.json() : { supabaseConfigured: false }))
+        .catch(() => ({ supabaseConfigured: false }));
+    }
+    return configPromise;
+  }
+
+  async function isConfigured() {
+    const cfg = await fetchConfig();
+    return Boolean(cfg && cfg.supabaseConfigured && cfg.supabaseUrl && cfg.supabaseAnonKey);
+  }
+
+  async function getClient() {
+    if (!clientPromise) {
+      clientPromise = (async () => {
+        const cfg = await fetchConfig();
+        if (!cfg || !cfg.supabaseConfigured || !cfg.supabaseUrl || !cfg.supabaseAnonKey) {
+          return null;
+        }
+        if (!window.supabase || typeof window.supabase.createClient !== "function") {
+          console.error("Supabase browser SDK not loaded.");
+          return null;
+        }
+        return window.supabase.createClient(cfg.supabaseUrl, cfg.supabaseAnonKey, {
+          auth: {
+            flowType: "pkce",
+            autoRefreshToken: true,
+            persistSession: true,
+            detectSessionInUrl: true,
+          },
+        });
+      })();
+    }
+    return clientPromise;
+  }
+
+  async function getSession() {
+    const client = await getClient();
+    if (!client) return null;
+    try {
+      const { data, error } = await client.auth.getSession();
+      if (error) return null;
+      return data?.session || null;
+    } catch {
+      return null;
+    }
+  }
+
+  async function getUser() {
+    const session = await getSession();
+    return session?.user || null;
+  }
+
+  async function getAccessToken() {
+    const session = await getSession();
+    return session?.access_token || "";
+  }
+
+  async function authFetch(url, options = {}) {
+    const token = await getAccessToken();
+    const headers = new Headers(options.headers || {});
+    if (token) {
+      headers.set("Authorization", `Bearer ${token}`);
+    }
+    return fetch(url, { ...options, headers });
+  }
+
+  async function signOut(redirectTo = "/") {
+    const client = await getClient();
+    if (client) {
+      await client.auth.signOut().catch(() => {});
+    }
+    if (redirectTo) {
+      window.location.href = redirectTo;
+    }
+  }
+
+  function isValidEmail(email) {
+    return /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(String(email || "").trim());
+  }
+
+  function evaluatePasswordStrength(password) {
+    const pw = String(password || "");
+    if (!pw) return { score: 0, label: "", level: "empty" };
+
+    let score = 0;
+    if (pw.length >= 8) score++;
+    if (pw.length >= 12) score++;
+    if (/[a-z]/.test(pw) && /[A-Z]/.test(pw)) score++;
+    if (/\d/.test(pw)) score++;
+    if (/[^A-Za-z0-9]/.test(pw)) score++;
+
+    if (pw.length < 8) return { score: 1, label: "Too short (min 8 characters)", level: "weak" };
+    if (score <= 2) return { score: 2, label: "Weak", level: "weak" };
+    if (score === 3) return { score: 3, label: "Fair", level: "fair" };
+    if (score === 4) return { score: 4, label: "Good", level: "good" };
+    return { score: 5, label: "Strong", level: "strong" };
+  }
+
+  function friendlyAuthError(err, fallback = "Something went wrong. Please try again.") {
+    const msg = String(err?.message || err || "").toLowerCase();
+    if (!msg) return fallback;
+
+    if (msg.includes("invalid login credentials") || msg.includes("wrong password")) {
+      return "Incorrect email or password. Please check your details and try again.";
+    }
+    if (msg.includes("email not confirmed")) {
+      return "Please verify your email address before logging in. Check your inbox (and spam folder) for the confirmation link.";
+    }
+    if (
+      msg.includes("already registered") ||
+      msg.includes("user already exists") ||
+      msg.includes("already been registered")
+    ) {
+      return "An account with this email is already registered. Try logging in instead.";
+    }
+    if (msg.includes("password should be at least") || msg.includes("weak password")) {
+      return "Please choose a stronger password (at least 8 characters).";
+    }
+    if (msg.includes("rate limit") || msg.includes("too many requests") || msg.includes("over_email_send_rate_limit")) {
+      return "Too many attempts right now. Please wait a few minutes and try again.";
+    }
+    if (
+      msg.includes("failed to fetch") ||
+      msg.includes("networkerror") ||
+      msg.includes("network request failed") ||
+      msg.includes("load failed")
+    ) {
+      return "Network error. Please check your internet connection and try again.";
+    }
+    if (msg.includes("provider is not enabled") || msg.includes("unsupported provider")) {
+      return "Google sign-in is not enabled yet. Please sign up or log in with email and password.";
+    }
+    if (msg.includes("same password") || msg.includes("different from the old password")) {
+      return "Please choose a new password that is different from your current password.";
+    }
+    if (msg.includes("expired") || msg.includes("invalid token") || msg.includes("otp_expired")) {
+      return "This link has expired or is invalid. Please request a new one.";
+    }
+
+    return String(err?.message || fallback);
+  }
+
+  function getInitials(name, email) {
+    const cleanName = String(name || "").trim();
+    if (cleanName) {
+      const parts = cleanName.split(/\s+/).filter(Boolean);
+      if (parts.length >= 2) return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
+      return cleanName.slice(0, 2).toUpperCase();
+    }
+    const cleanEmail = String(email || "").trim();
+    return cleanEmail ? cleanEmail.slice(0, 2).toUpperCase() : "PL";
+  }
+
+  function getDisplayName(user, profileName) {
+    return (
+      String(profileName || "").trim() ||
+      String(user?.user_metadata?.full_name || user?.user_metadata?.name || "").trim() ||
+      String(user?.email || "").split("@")[0] ||
+      "Researcher"
+    );
+  }
+
+  async function fetchProfile(user) {
+    const client = await getClient();
+    if (!client || !user?.id) return null;
+    try {
+      const { data, error } = await client
+        .from("profiles")
+        .select("id, full_name, created_at")
+        .eq("id", user.id)
+        .maybeSingle();
+      if (error) return null;
+      return data || null;
+    } catch {
+      return null;
+    }
+  }
+
+  async function safeNextUrl(defaultUrl = "/dashboard") {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const next = params.get("next") || "";
+      if (next.startsWith("/") && !next.startsWith("//") && !next.includes("\\")) {
+        return next;
+      }
+    } catch {}
+    return defaultUrl;
+  }
+
+  // Render header auth controls (Login/Sign up for guests; avatar, Dashboard, Logout for signed-in users)
+  async function renderHeaderAuth(containerId = "headerAuth") {
+    const container = document.getElementById(containerId);
+    if (!container) return null;
+
+    const configured = await isConfigured();
+    const session = configured ? await getSession() : null;
+    const user = session?.user || null;
+
+    container.textContent = "";
+
+    if (user) {
+      const profile = await fetchProfile(user);
+      const displayName = getDisplayName(user, profile?.full_name);
+
+      const wrap = document.createElement("div");
+      wrap.className = "header-user";
+
+      const avatarLink = document.createElement("a");
+      avatarLink.href = "/dashboard";
+      avatarLink.className = "header-avatar-link";
+      avatarLink.title = `${displayName} — Go to Dashboard`;
+      avatarLink.setAttribute("aria-label", `${displayName} — Go to Dashboard`);
+
+      const avatar = document.createElement("span");
+      avatar.className = "user-avatar";
+      avatar.textContent = getInitials(displayName, user.email);
+      avatarLink.appendChild(avatar);
+
+      const dashLink = document.createElement("a");
+      dashLink.href = "/dashboard";
+      dashLink.className = "btn btn-ghost btn-sm header-dash-btn";
+      dashLink.textContent = "Dashboard";
+
+      const logoutBtn = document.createElement("button");
+      logoutBtn.type = "button";
+      logoutBtn.className = "btn btn-secondary btn-sm header-logout-btn";
+      logoutBtn.textContent = "Log out";
+      logoutBtn.addEventListener("click", async () => {
+        logoutBtn.disabled = true;
+        logoutBtn.textContent = "Logging out...";
+        await signOut("/");
+      });
+
+      wrap.append(avatarLink, dashLink, logoutBtn);
+      container.appendChild(wrap);
+      return { user, profile };
+    }
+
+    const guestWrap = document.createElement("div");
+    guestWrap.className = "header-guest";
+
+    const loginLink = document.createElement("a");
+    loginLink.href = "/login";
+    loginLink.className = "btn btn-ghost btn-sm";
+    loginLink.textContent = "Log in";
+
+    const signupLink = document.createElement("a");
+    signupLink.href = "/signup";
+    signupLink.className = "btn btn-primary btn-sm";
+    signupLink.textContent = "Sign up";
+
+    guestWrap.append(loginLink, signupLink);
+    container.appendChild(guestWrap);
+    return null;
+  }
+
+  // Theme toggle shared on secondary pages (auth, dashboard, privacy, terms)
+  function bindThemeToggle() {
+    const toggle = document.getElementById("themeToggle");
+    const label = document.getElementById("themeLabel");
+    if (!toggle) return;
+
+    const sync = () => {
+      const isDark = document.documentElement.getAttribute("data-theme") === "dark";
+      if (label) label.textContent = isDark ? "Light" : "Dark";
+      toggle.setAttribute("aria-label", isDark ? "Switch to light mode" : "Switch to dark mode");
+    };
+
+    toggle.addEventListener("click", () => {
+      const current = document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "light";
+      const next = current === "dark" ? "light" : "dark";
+      document.documentElement.setAttribute("data-theme", next);
+      try {
+        localStorage.setItem("paperlens-theme", next);
+      } catch {}
+      sync();
+    });
+    sync();
+  }
+
+  // Password visibility toggle helper (usable on auth pages & dashboard settings)
+  function bindPasswordToggles(root = document) {
+    root.querySelectorAll("[data-toggle-password]").forEach((btn) => {
+      if (btn.dataset.bound === "1") return;
+      btn.dataset.bound = "1";
+      btn.addEventListener("click", () => {
+        const targetId = btn.getAttribute("data-toggle-password");
+        const input = document.getElementById(targetId);
+        if (!input) return;
+        const showing = input.type === "text";
+        input.type = showing ? "password" : "text";
+        btn.setAttribute("aria-pressed", String(!showing));
+        btn.setAttribute("aria-label", showing ? "Show password" : "Hide password");
+        btn.textContent = showing ? "Show" : "Hide";
+      });
+    });
+  }
+
+  // Live password strength indicator helper
+  function bindPasswordStrength(inputId, meterId, labelId) {
+    const input = document.getElementById(inputId);
+    const meter = document.getElementById(meterId);
+    const label = document.getElementById(labelId);
+    if (!input || !meter || !label) return;
+
+    const update = () => {
+      const res = evaluatePasswordStrength(input.value);
+      meter.setAttribute("data-level", res.level);
+      const bar = meter.querySelector(".strength-fill");
+      if (bar) {
+        const pct = res.score === 0 ? 0 : Math.min(100, res.score * 20);
+        bar.style.width = `${pct}%`;
+      }
+      label.textContent = res.label;
+    };
+
+    input.addEventListener("input", update);
+    update();
+  }
+
+  // Listen for auth state changes across tabs (only when configured)
+  function initThemeAndHeader() {
+    bindThemeToggle();
+    bindPasswordToggles();
+    if (document.getElementById("headerAuth")) {
+      renderHeaderAuth("headerAuth");
+    }
+  }
+
+  window.PaperLensAuth = {
+    fetchConfig,
+    isConfigured,
+    getClient,
+    getSession,
+    getUser,
+    getAccessToken,
+    authFetch,
+    signOut,
+    fetchProfile,
+    getInitials,
+    getDisplayName,
+    isValidEmail,
+    evaluatePasswordStrength,
+    friendlyAuthError,
+    safeNextUrl,
+    renderHeaderAuth,
+    bindThemeToggle,
+    bindPasswordToggles,
+    bindPasswordStrength,
+  };
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", initThemeAndHeader);
+  } else {
+    initThemeAndHeader();
+  }
+})();

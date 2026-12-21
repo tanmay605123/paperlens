@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -7,6 +8,7 @@ import dotenv from "dotenv";
 import express from "express";
 import rateLimit from "express-rate-limit";
 import multer from "multer";
+import { createClient } from "@supabase/supabase-js";
 import { GoogleGenAI } from "@google/genai";
 import { buildComparisonDocxBuffer, buildReviewDocxBuffer } from "./lib/docxBuilder.js";
 
@@ -31,8 +33,216 @@ const MAX_JSON_BODY_LIMIT = "1024mb"; // 1 GB text payload limit
 const MIN_PAPERS = 2;
 const MAX_PAPERS = 5;
 const MAX_CHARS_PER_PAPER = 120000;
+const GUEST_TRIAL_COOKIE = "pl_guest_trial";
+const GUEST_TRIAL_SECRET =
+  (process.env.COOKIE_SECRET || "").trim() ||
+  crypto
+    .createHash("sha256")
+    .update(`${process.env.SUPABASE_URL || ""}:${process.env.API_KEY || "paperlens-local"}`)
+    .digest("hex");
 
 let cachedPdfjs = null;
+let cachedSupabaseAuth = null;
+let cachedSupabaseAdmin = null;
+
+function getSupabasePublicConfig() {
+  const url = (process.env.SUPABASE_URL || "").trim().replace(/\/+$/, "");
+  const anonKey = (process.env.SUPABASE_ANON_KEY || "").trim();
+  const configured = Boolean(
+    url &&
+      anonKey &&
+      !url.includes("your-project-ref") &&
+      anonKey !== "your_supabase_anon_key_here"
+  );
+  return { url, anonKey, configured };
+}
+
+function getSupabaseAuthClient() {
+  const { url, anonKey, configured } = getSupabasePublicConfig();
+  if (!configured) return null;
+  if (!cachedSupabaseAuth) {
+    cachedSupabaseAuth = createClient(url, anonKey, {
+      auth: {
+        persistSession: false,
+        autoRefreshToken: false,
+        detectSessionInUrl: false,
+      },
+    });
+  }
+  return cachedSupabaseAuth;
+}
+
+function getSupabaseAdminClient() {
+  const { url, configured } = getSupabasePublicConfig();
+  const serviceKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || "").trim();
+  if (!configured || !serviceKey || serviceKey === "your_supabase_service_role_key_here") {
+    return null;
+  }
+  if (!cachedSupabaseAdmin) {
+    cachedSupabaseAdmin = createClient(url, serviceKey, {
+      auth: {
+        persistSession: false,
+        autoRefreshToken: false,
+        detectSessionInUrl: false,
+      },
+    });
+  }
+  return cachedSupabaseAdmin;
+}
+
+function parseCookies(req) {
+  const header = String(req.headers?.cookie || "");
+  const cookies = {};
+  if (!header) return cookies;
+  for (const part of header.split(";")) {
+    const idx = part.indexOf("=");
+    if (idx === -1) continue;
+    const key = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    if (key) {
+      try {
+        cookies[key] = decodeURIComponent(val);
+      } catch {
+        cookies[key] = val;
+      }
+    }
+  }
+  return cookies;
+}
+
+function signGuestTrialToken(value = "used") {
+  const sig = crypto
+    .createHmac("sha256", GUEST_TRIAL_SECRET)
+    .update(value)
+    .digest("base64url");
+  return `${value}.${sig}`;
+}
+
+function hasUsedGuestTrial(req) {
+  const token = parseCookies(req)[GUEST_TRIAL_COOKIE];
+  if (!token || !token.includes(".")) return false;
+  const [value, sig] = token.split(".");
+  if (value !== "used" || !sig) return false;
+  const expected = crypto
+    .createHmac("sha256", GUEST_TRIAL_SECRET)
+    .update(value)
+    .digest("base64url");
+  try {
+    return crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expected));
+  } catch {
+    return false;
+  }
+}
+
+function setGuestTrialCookie(req, res) {
+  const isHttps =
+    Boolean(req.secure) || String(req.headers["x-forwarded-proto"] || "").includes("https");
+  const token = encodeURIComponent(signGuestTrialToken("used"));
+  const parts = [
+    `${GUEST_TRIAL_COOKIE}=${token}`,
+    "Path=/",
+    "HttpOnly",
+    "SameSite=Lax",
+    "Max-Age=31536000",
+  ];
+  if (isHttps || process.env.VERCEL) {
+    parts.push("Secure");
+  }
+  res.append("Set-Cookie", parts.join("; "));
+}
+
+function extractBearerToken(req) {
+  const authHeader = String(req.headers?.authorization || "");
+  const match = authHeader.match(/^Bearer\s+(.+)$/i);
+  return match ? match[1].trim() : "";
+}
+
+async function verifyJwtFromRequest(req) {
+  const token = extractBearerToken(req);
+  if (!token) return { present: false, user: null, error: null };
+
+  const client = getSupabaseAuthClient();
+  if (!client) {
+    return {
+      present: true,
+      user: null,
+      status: 503,
+      error: "Authentication is not configured on the server yet (missing SUPABASE_URL / SUPABASE_ANON_KEY).",
+    };
+  }
+
+  try {
+    const { data, error } = await client.auth.getUser(token);
+    if (error || !data?.user?.id) {
+      return {
+        present: true,
+        user: null,
+        status: 401,
+        error: "Your session has expired or is invalid. Please log in again.",
+      };
+    }
+    return { present: true, user: data.user, error: null };
+  } catch (err) {
+    console.error("Supabase JWT verification error:", err.message);
+    return {
+      present: true,
+      user: null,
+      status: 502,
+      error: "Could not verify your session right now. Please try again.",
+    };
+  }
+}
+
+// Strict auth middleware — requires a valid verified Supabase JWT
+async function requireAuth(req, res, next) {
+  const result = await verifyJwtFromRequest(req);
+  if (!result.present) {
+    return res.status(401).json({
+      error: "Please log in to continue.",
+      code: "AUTH_REQUIRED",
+    });
+  }
+  if (result.error || !result.user) {
+    return res.status(result.status || 401).json({
+      error: result.error || "Unauthorized.",
+      code: "INVALID_SESSION",
+    });
+  }
+  req.user = result.user;
+  return next();
+}
+
+// Compare/review auth middleware:
+// - Always verifies Supabase JWT when an Authorization header is sent (never trusts body user_id)
+// - Allows guests 1 free trial comparison (tracked with a signed HttpOnly cookie), then requires signup/login
+function optionalAuthWithGuestTrial({ enforceOneTrial = false } = {}) {
+  return async (req, res, next) => {
+    const result = await verifyJwtFromRequest(req);
+    if (result.present) {
+      if (result.error || !result.user) {
+        return res.status(result.status || 401).json({
+          error: result.error || "Invalid session. Please log in again.",
+          code: "INVALID_SESSION",
+        });
+      }
+      req.user = result.user;
+      req.isGuest = false;
+      return next();
+    }
+
+    req.user = null;
+    req.isGuest = true;
+
+    if (enforceOneTrial && hasUsedGuestTrial(req)) {
+      return res.status(403).json({
+        error:
+          "You've used your free guest comparison. Create a free account or log in to keep comparing and save your history.",
+        code: "AUTH_REQUIRED",
+      });
+    }
+    return next();
+  };
+}
 
 async function getPdfjs() {
   if (!cachedPdfjs) {
@@ -240,6 +450,16 @@ const aiLimiter = rateLimit({
   },
 });
 
+const authLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 10,
+  standardHeaders: "draft-7",
+  legacyHeaders: false,
+  message: {
+    error: "Too many account requests from this IP. Please wait a few minutes and try again.",
+  },
+});
+
 app.use("/api", apiLimiter);
 app.use(express.json({ limit: MAX_JSON_BODY_LIMIT }));
 app.use(express.static(path.join(__dirname, "public")));
@@ -436,12 +656,25 @@ function mapAiError(error) {
   };
 }
 
+// Public client config (ONLY safe public values — never exposes service role or AI API key)
+app.get("/api/config", (_req, res) => {
+  const { url, anonKey, configured } = getSupabasePublicConfig();
+  res.setHeader("Cache-Control", "no-store");
+  res.json({
+    supabaseConfigured: configured,
+    supabaseUrl: configured ? url : "",
+    supabaseAnonKey: configured ? anonKey : "",
+  });
+});
+
 // Health & config status endpoint (never exposes secrets)
 app.get("/api/health", (_req, res) => {
   const apiKey = (process.env.API_KEY || "").trim();
+  const { configured: supabaseConfigured } = getSupabasePublicConfig();
   res.json({
     ok: true,
     apiKeyConfigured: Boolean(apiKey && apiKey !== "your_api_key_here"),
+    supabaseConfigured,
     model: MODEL,
     limits: {
       maxFileSizeMb: 1024,
@@ -450,6 +683,39 @@ app.get("/api/health", (_req, res) => {
       maxPapers: MAX_PAPERS,
     },
   });
+});
+
+// Delete authenticated user account and all their data (uses backend-only service role key)
+app.post("/api/account/delete", authLimiter, requireAuth, async (req, res) => {
+  const admin = getSupabaseAdminClient();
+  if (!admin) {
+    return res.status(503).json({
+      error:
+        "Account deletion is not configured on the server yet. Please ask the administrator to add SUPABASE_SERVICE_ROLE_KEY.",
+    });
+  }
+
+  // Strictly use the verified JWT user ID — never trust any userId in the request body
+  const userId = req.user.id;
+  try {
+    await admin.from("comparisons").delete().eq("user_id", userId);
+    await admin.from("profiles").delete().eq("id", userId);
+
+    const { error } = await admin.auth.admin.deleteUser(userId);
+    if (error) {
+      console.error("Failed to delete auth user:", error.message);
+      return res.status(500).json({
+        error: "Could not complete account deletion. Please try again shortly.",
+      });
+    }
+
+    return res.json({ ok: true, deleted: true });
+  } catch (err) {
+    console.error("Error in /api/account/delete:", err.message);
+    return res.status(500).json({
+      error: "An unexpected error occurred while deleting your account.",
+    });
+  }
 });
 
 // Upload & extract PDF text endpoint (modern pdfjs-dist -> pdf-parse fallback -> Gemini OCR fallback)
@@ -603,7 +869,11 @@ app.post("/api/extract-pdfs", (req, res) => {
 });
 
 // OCR rendered page images sent from the browser (enables scanned PDFs up to 1 GB on Vercel)
-app.post("/api/ocr-pages", aiLimiter, async (req, res) => {
+app.post(
+  "/api/ocr-pages",
+  aiLimiter,
+  optionalAuthWithGuestTrial({ enforceOneTrial: false }),
+  async (req, res) => {
   try {
     const fileName = String(req.body?.name || "Scanned PDF").slice(0, 160);
     const totalPages = Math.max(0, Number(req.body?.pages) || 0);
@@ -663,7 +933,11 @@ app.post("/api/ocr-pages", aiLimiter, async (req, res) => {
 });
 
 // Compare 2-5 papers and return structured JSON
-app.post("/api/compare", aiLimiter, async (req, res) => {
+app.post(
+  "/api/compare",
+  aiLimiter,
+  optionalAuthWithGuestTrial({ enforceOneTrial: true }),
+  async (req, res) => {
   const startTime = Date.now();
   try {
     const rawPapers = req.body?.papers;
@@ -763,12 +1037,18 @@ ${formatPapersForPrompt(papers)}
       });
     }
 
+    if (req.isGuest) {
+      setGuestTrialCookie(req, res);
+    }
+
     return res.json({
       comparison: {
         papers: normalizedPapers,
         similaritiesAndDifferences: String(parsed?.similaritiesAndDifferences || "Not mentioned"),
         researchGap: String(parsed?.researchGap || "Not mentioned"),
       },
+      authenticated: Boolean(req.user),
+      guestTrialUsed: Boolean(req.isGuest),
       durationMs: Date.now() - startTime,
     });
   } catch (error) {
@@ -779,7 +1059,11 @@ ${formatPapersForPrompt(papers)}
 });
 
 // Generate literature review text from papers (+ optional comparison context)
-app.post("/api/review", aiLimiter, async (req, res) => {
+app.post(
+  "/api/review",
+  aiLimiter,
+  optionalAuthWithGuestTrial({ enforceOneTrial: false }),
+  async (req, res) => {
   try {
     const rawPapers = req.body?.papers;
     if (!Array.isArray(rawPapers) || rawPapers.length < MIN_PAPERS || rawPapers.length > MAX_PAPERS) {
@@ -948,6 +1232,26 @@ app.use((err, req, res, next) => {
 // Catch-all for unknown /api routes
 app.use("/api", (_req, res) => {
   res.status(404).json({ error: "API endpoint not found." });
+});
+
+// Clean routes for multi-page auth, dashboard & legal pages (mirrors vercel.json rewrites)
+const PAGE_ROUTES = {
+  "/signup": "signup.html",
+  "/login": "login.html",
+  "/forgot-password": "forgot-password.html",
+  "/reset-password": "reset-password.html",
+  "/dashboard": "dashboard.html",
+  "/privacy": "privacy.html",
+  "/terms": "terms.html",
+};
+
+Object.entries(PAGE_ROUTES).forEach(([route, fileName]) => {
+  app.get(route, (_req, res) => {
+    if (["/login", "/signup", "/forgot-password", "/reset-password", "/dashboard"].includes(route)) {
+      res.setHeader("X-Robots-Tag", "noindex, nofollow");
+    }
+    res.sendFile(path.join(__dirname, "public", fileName));
+  });
 });
 
 // Serve single-page app for all other routes
