@@ -159,20 +159,46 @@
       "=".repeat(44),
       "",
     ];
+    if (comp.executiveSummary) {
+      lines.push("QUICK TAKEAWAY", "-".repeat(20), comp.executiveSummary, "");
+    }
     papers.forEach((p, idx) => {
       lines.push(`[${p.label || `Paper ${idx + 1}`}]`);
       COMPARISON_ROWS.forEach(([label, key]) => {
-        lines.push(`  ${label}: ${p?.[key] || "Not mentioned"}`);
+        lines.push(`  ${label}:`);
+        String(p?.[key] || "Not mentioned")
+          .split(/\r?\n/)
+          .filter(Boolean)
+          .forEach((ln) => lines.push(`    ${ln.trim()}`));
       });
       lines.push("");
     });
-    lines.push("SIMILARITIES AND DIFFERENCES");
-    lines.push("-".repeat(30));
-    lines.push(comp.similaritiesAndDifferences || "Not mentioned");
-    lines.push("");
-    lines.push("RESEARCH GAP");
-    lines.push("-".repeat(30));
-    lines.push(comp.researchGap || "Not mentioned");
+    if (Array.isArray(comp.similarities) && comp.similarities.length > 0) {
+      lines.push("KEY SIMILARITIES", "-".repeat(20));
+      comp.similarities.forEach((s) => lines.push(`- ${s}`));
+      lines.push("");
+    }
+    if (Array.isArray(comp.differences) && comp.differences.length > 0) {
+      lines.push("KEY DIFFERENCES", "-".repeat(20));
+      comp.differences.forEach((d) => lines.push(`- ${d}`));
+      lines.push("");
+    }
+    if (!(comp.similarities?.length || comp.differences?.length)) {
+      lines.push("SIMILARITIES AND DIFFERENCES", "-".repeat(30));
+      lines.push(comp.similaritiesAndDifferences || "Not mentioned", "");
+    }
+    if (Array.isArray(comp.researchGaps) && comp.researchGaps.length > 0) {
+      lines.push("OPEN RESEARCH GAPS", "-".repeat(20));
+      comp.researchGaps.forEach((g) => lines.push(`- ${g}`));
+      lines.push("");
+    } else {
+      lines.push("RESEARCH GAP", "-".repeat(30));
+      lines.push(comp.researchGap || "Not mentioned", "");
+    }
+    if (Array.isArray(comp.bestFor) && comp.bestFor.length > 0) {
+      lines.push("WHICH PAPER FITS BEST?", "-".repeat(24));
+      comp.bestFor.forEach((b) => lines.push(`- ${b.label}: ${b.recommendation}`));
+    }
 
     if (item?.literature_review) {
       lines.push("", "LITERATURE REVIEW", "=".repeat(24), stripMarkdown(item.literature_review));
@@ -499,7 +525,21 @@
     const comp = item.comparison_result || {};
     const papers = Array.isArray(comp.papers) ? comp.papers : [];
 
-    // Table
+    // Executive summary inside modal
+    if (comp.executiveSummary) {
+      const execBox = document.createElement("div");
+      execBox.className = "executive-summary-card modal-exec-box";
+      const execLbl = document.createElement("span");
+      execLbl.className = "exec-label";
+      execLbl.textContent = "Quick Takeaway";
+      const execP = document.createElement("p");
+      execP.className = "exec-text";
+      execP.textContent = comp.executiveSummary;
+      execBox.append(execLbl, execP);
+      el.viewModalBody.appendChild(execBox);
+    }
+
+    // Table with bullet formatting & paper title subtitles
     if (papers.length > 0) {
       const tableWrap = document.createElement("div");
       tableWrap.className = "table-scroll modal-table-wrap";
@@ -517,7 +557,17 @@
       papers.forEach((p, idx) => {
         const th = document.createElement("th");
         th.scope = "col";
-        th.textContent = p?.label || `Paper ${idx + 1}`;
+        const ls = document.createElement("span");
+        ls.className = "th-paper-label";
+        ls.textContent = p?.label || `Paper ${idx + 1}`;
+        th.appendChild(ls);
+        const pt = String(p?.title || "").trim();
+        if (pt && !/^not mentioned\.?$/i.test(pt)) {
+          const ts = document.createElement("span");
+          ts.className = "th-paper-title";
+          ts.textContent = pt.length > 60 ? `${pt.slice(0, 60)}…` : pt;
+          th.appendChild(ts);
+        }
         hRow.appendChild(th);
       });
       thead.appendChild(hRow);
@@ -533,9 +583,31 @@
 
         papers.forEach((p) => {
           const td = document.createElement("td");
-          const val = String(p?.[key] || "Not mentioned").trim();
-          td.textContent = val;
-          if (/^not mentioned\.?$/i.test(val)) td.classList.add("is-missing");
+          const val = String(p?.[key] || "Not mentioned").trim() || "Not mentioned";
+          if (/^not mentioned\.?$/i.test(val)) {
+            td.classList.add("is-missing");
+            const pill = document.createElement("span");
+            pill.className = "missing-pill";
+            pill.textContent = "Not mentioned";
+            td.appendChild(pill);
+          } else {
+            const lines = val.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+            if (lines.length > 1 || lines.some((l) => /^[-*•]\s+/.test(l))) {
+              const ul = document.createElement("ul");
+              ul.className = "cell-list";
+              lines.forEach((ln) => {
+                const li = document.createElement("li");
+                appendInlineFormatted(li, ln.replace(/^[-*•]\s+/, ""));
+                ul.appendChild(li);
+              });
+              td.appendChild(ul);
+            } else {
+              const para = document.createElement("p");
+              para.className = "cell-text";
+              appendInlineFormatted(para, val);
+              td.appendChild(para);
+            }
+          }
           tr.appendChild(td);
         });
         tbody.appendChild(tr);
@@ -546,22 +618,73 @@
       el.viewModalBody.appendChild(tableWrap);
     }
 
-    // Summaries
-    const simH = document.createElement("h3");
-    simH.className = "modal-section-heading";
-    simH.textContent = "Similarities and Differences";
-    const simP = document.createElement("p");
-    simP.className = "summary-text";
-    simP.textContent = comp.similaritiesAndDifferences || "Not mentioned";
+    // Structured Insights inside modal (with fallback for older saved rows)
+    const sims = Array.isArray(comp.similarities) ? comp.similarities.filter(Boolean) : [];
+    const diffs = Array.isArray(comp.differences) ? comp.differences.filter(Boolean) : [];
+    const gaps = Array.isArray(comp.researchGaps) ? comp.researchGaps.filter(Boolean) : [];
+    const bestFor = Array.isArray(comp.bestFor) ? comp.bestFor.filter((b) => b?.recommendation) : [];
 
-    const gapH = document.createElement("h3");
-    gapH.className = "modal-section-heading";
-    gapH.textContent = "Research Gap";
-    const gapP = document.createElement("p");
-    gapP.className = "summary-text";
-    gapP.textContent = comp.researchGap || "Not mentioned";
+    const appendBulletSection = (heading, items, extraClass = "") => {
+      const box = document.createElement("div");
+      box.className = `insight-card modal-insight-box ${extraClass}`.trim();
+      const h = document.createElement("h3");
+      h.className = "modal-section-heading";
+      h.textContent = heading;
+      const ul = document.createElement("ul");
+      ul.className = "insight-list";
+      items.forEach((it) => {
+        const li = document.createElement("li");
+        appendInlineFormatted(li, String(it));
+        ul.appendChild(li);
+      });
+      box.append(h, ul);
+      el.viewModalBody.appendChild(box);
+    };
 
-    el.viewModalBody.append(simH, simP, gapH, gapP);
+    if (sims.length > 0 || diffs.length > 0) {
+      if (sims.length > 0) appendBulletSection("Key Similarities", sims, "insight-similar");
+      if (diffs.length > 0) appendBulletSection("Key Differences", diffs, "insight-diff");
+    } else {
+      const simH = document.createElement("h3");
+      simH.className = "modal-section-heading";
+      simH.textContent = "Similarities and Differences";
+      const simP = document.createElement("p");
+      simP.className = "summary-text";
+      simP.textContent = comp.similaritiesAndDifferences || "Not mentioned";
+      el.viewModalBody.append(simH, simP);
+    }
+
+    if (gaps.length > 0) {
+      appendBulletSection("Open Research Gaps", gaps, "insight-gap");
+    } else {
+      const gapH = document.createElement("h3");
+      gapH.className = "modal-section-heading";
+      gapH.textContent = "Research Gap";
+      const gapP = document.createElement("p");
+      gapP.className = "summary-text";
+      gapP.textContent = comp.researchGap || "Not mentioned";
+      el.viewModalBody.append(gapH, gapP);
+    }
+
+    if (bestFor.length > 0) {
+      const bfH = document.createElement("h3");
+      bfH.className = "modal-section-heading";
+      bfH.textContent = "Which Paper Fits Best?";
+      const bfGrid = document.createElement("div");
+      bfGrid.className = "best-for-grid";
+      bestFor.forEach((b) => {
+        const itemBox = document.createElement("div");
+        itemBox.className = "best-for-item";
+        const tag = document.createElement("span");
+        tag.className = "best-for-tag";
+        tag.textContent = b.label || "Paper";
+        const p = document.createElement("p");
+        p.textContent = b.recommendation;
+        itemBox.append(tag, p);
+        bfGrid.appendChild(itemBox);
+      });
+      el.viewModalBody.append(bfH, bfGrid);
+    }
 
     // Literature Review
     if (item.literature_review) {

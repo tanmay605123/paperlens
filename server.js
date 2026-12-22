@@ -716,6 +716,11 @@ STRICT RULES (never violate these):
 const COMPARISON_SCHEMA = {
   type: "object",
   properties: {
+    executiveSummary: {
+      type: "string",
+      description:
+        "A clear, plain-English 2–3 sentence overview explaining what these papers study together and the main comparative takeaway.",
+    },
     papers: {
       type: "array",
       description: "One structured entry per provided paper, in the exact order given.",
@@ -730,31 +735,38 @@ const COMPARISON_SCHEMA = {
           },
           researchProblem: {
             type: "string",
-            description: "Core research problem or objective addressed, or 'Not mentioned'.",
+            description:
+              "Core research problem or objective in 1–2 short, plain-English sentences (no jargon walls), or 'Not mentioned'.",
           },
           methodology: {
             type: "string",
-            description: "Methods, models, algorithms, or study design used, or 'Not mentioned'.",
+            description:
+              "Methods, models, algorithms, or study design as 2–4 concise bullet lines starting with '- ', or 'Not mentioned'.",
           },
           dataset: {
             type: "string",
-            description: "Dataset(s), sample size, or data sources used, or 'Not mentioned'.",
+            description:
+              "Datasets, sample size, or benchmarks as short bullet lines starting with '- ' (or a single concise line), or 'Not mentioned'.",
           },
           keyFindings: {
             type: "string",
-            description: "Primary results and key findings reported, or 'Not mentioned'.",
+            description:
+              "Primary results and metrics as 2–4 crisp bullet lines starting with '- ' (preserve exact numbers/metrics from the paper), or 'Not mentioned'.",
           },
           strengths: {
             type: "string",
-            description: "Notable strengths explicitly supported by the paper, or 'Not mentioned'.",
+            description:
+              "2–3 concrete strengths explicitly supported by the paper as bullet lines starting with '- ', or 'Not mentioned'.",
           },
           limitations: {
             type: "string",
-            description: "Limitations stated in the paper, or 'Not mentioned'.",
+            description:
+              "2–3 limitations stated in the paper as bullet lines starting with '- ', or 'Not mentioned'.",
           },
           futureWork: {
             type: "string",
-            description: "Future research directions stated in the paper, or 'Not mentioned'.",
+            description:
+              "1–3 future directions stated in the paper as bullet lines starting with '- ', or 'Not mentioned'.",
           },
         },
         required: [
@@ -771,18 +783,61 @@ const COMPARISON_SCHEMA = {
         ],
       },
     },
+    similarities: {
+      type: "array",
+      description:
+        "3–5 crisp, specific bullet points describing what the provided papers share (topic, goals, architectures, datasets, or findings). Name the papers explicitly (e.g., 'Paper 1 & Paper 2').",
+      items: { type: "string" },
+    },
+    differences: {
+      type: "array",
+      description:
+        "3–6 crisp, specific bullet points contrasting how the papers differ in approach, dataset, metrics, scale, strengths, or scope. Name the papers explicitly.",
+      items: { type: "string" },
+    },
+    researchGaps: {
+      type: "array",
+      description:
+        "3–5 actionable, clearly written open research gaps revealed strictly by comparing the provided papers (their stated limitations, missing comparisons, or suggested future work).",
+      items: { type: "string" },
+    },
+    bestFor: {
+      type: "array",
+      description:
+        "2–4 short recommendations telling a reader which provided paper to read first depending on their goal (grounded strictly in the paper text).",
+      items: {
+        type: "object",
+        properties: {
+          label: { type: "string", description: "Short use-case tag like 'Paper 1' or 'Paper 2'." },
+          recommendation: {
+            type: "string",
+            description: "One short, plain-English sentence explaining when this paper is most useful.",
+          },
+        },
+        required: ["label", "recommendation"],
+      },
+    },
     similaritiesAndDifferences: {
       type: "string",
       description:
-        "A concise, clearly written summary comparing the key similarities and key differences across the provided papers.",
+        "A well-formatted, readable summary with short paragraphs comparing the key similarities and key differences across the provided papers.",
     },
     researchGap: {
       type: "string",
       description:
-        "A focused summary of the open research gaps revealed solely by comparing the provided papers (their stated limitations, missing angles, and future work).",
+        "A focused, readable summary of the open research gaps revealed solely by comparing the provided papers.",
     },
   },
-  required: ["papers", "similaritiesAndDifferences", "researchGap"],
+  required: [
+    "executiveSummary",
+    "papers",
+    "similarities",
+    "differences",
+    "researchGaps",
+    "bestFor",
+    "similaritiesAndDifferences",
+    "researchGap",
+  ],
 };
 
 function formatPapersForPrompt(papers) {
@@ -1566,11 +1621,16 @@ app.post(
     const ai = getAiClient();
 
     const prompt = `
-Analyze and compare the following ${papers.length} research papers side by side.
-For each paper, fill in every field strictly from the text provided for that paper.
-If a field is not stated in that paper, write exactly "Not mentioned".
-Keep cell values concise, informative, and scannable (1–4 sentences or short phrases).
-Return the result strictly matching the requested JSON schema.
+Analyze and compare the following ${papers.length} research papers side by side so a student or researcher can understand them effortlessly at a glance.
+
+WRITING & FORMATTING RULES:
+- Use clear, plain, readable academic English—never write dense walls of text.
+- For methodology, dataset, keyFindings, strengths, limitations, and futureWork, write 1–4 short bullet lines starting with "- " (separated by newlines) so every point is instantly scannable.
+- Preserve exact metrics, numbers, dataset names, authors, and years from the papers.
+- In similarities, differences, and researchGaps, always refer to papers explicitly (e.g., "Paper 1", "Paper 2") and make every point concrete and directly comparable.
+- In bestFor, give one short, practical takeaway per paper grounded strictly in its text.
+- If a detail is not stated in a paper, write exactly "Not mentioned". NEVER invent outside facts, citations, or metrics.
+- Return valid JSON strictly matching the requested schema.
 
 ${formatPapersForPrompt(papers)}
 `.trim();
@@ -1626,6 +1686,12 @@ ${formatPapersForPrompt(papers)}
     }
 
     // Ensure every expected field exists with safe fallback
+    const cleanStringList = (arr) =>
+      (Array.isArray(arr) ? arr : [])
+        .map((s) => String(s || "").replace(/^[-*•]\s*/, "").trim())
+        .filter((s) => s.length > 0 && !/^not mentioned\.?$/i.test(s))
+        .slice(0, 8);
+
     const normalizedPapers = (Array.isArray(parsed.papers) ? parsed.papers : []).slice(0, MAX_PAPERS).map((item, i) => ({
       label: String(item?.label || `Paper ${i + 1}`),
       title: String(item?.title || "Not mentioned"),
@@ -1645,15 +1711,47 @@ ${formatPapersForPrompt(papers)}
       });
     }
 
+    const similarities = cleanStringList(parsed?.similarities);
+    const differences = cleanStringList(parsed?.differences);
+    const researchGaps = cleanStringList(parsed?.researchGaps);
+    const bestFor = (Array.isArray(parsed?.bestFor) ? parsed.bestFor : [])
+      .map((item, i) => ({
+        label: String(item?.label || `Paper ${i + 1}`).trim(),
+        recommendation: String(item?.recommendation || "").trim(),
+      }))
+      .filter((item) => item.recommendation.length > 0)
+      .slice(0, MAX_PAPERS);
+
+    const builtSimDiff = [
+      similarities.length > 0 ? `Key Similarities:\n${similarities.map((s) => `- ${s}`).join("\n")}` : "",
+      differences.length > 0 ? `Key Differences:\n${differences.map((d) => `- ${d}`).join("\n")}` : "",
+    ]
+      .filter(Boolean)
+      .join("\n\n");
+
+    const builtGaps =
+      researchGaps.length > 0 ? researchGaps.map((g) => `- ${g}`).join("\n") : "";
+
+    const executiveSummary = String(parsed?.executiveSummary || "").trim();
+    const similaritiesAndDifferences =
+      String(parsed?.similaritiesAndDifferences || "").trim() || builtSimDiff || "Not mentioned";
+    const researchGap =
+      String(parsed?.researchGap || "").trim() || builtGaps || "Not mentioned";
+
     if (req.isGuest) {
       setGuestTrialCookie(req, res);
     }
 
     return res.json({
       comparison: {
+        executiveSummary,
         papers: normalizedPapers,
-        similaritiesAndDifferences: String(parsed?.similaritiesAndDifferences || "Not mentioned"),
-        researchGap: String(parsed?.researchGap || "Not mentioned"),
+        similarities,
+        differences,
+        researchGaps,
+        bestFor,
+        similaritiesAndDifferences,
+        researchGap,
       },
       model: modelUsed,
       authenticated: Boolean(req.user),
@@ -1728,19 +1826,19 @@ REQUIREMENTS:
 
 REQUIRED STRUCTURE (use these exact markdown headings):
 ## Introduction
-Introduce the shared topic and scope of the ${papers.length} reviewed papers.
+Write 2 crisp paragraphs introducing the shared topic and scope of the ${papers.length} reviewed papers.
 
 ## Thematic Comparison
-Group and compare the papers by shared themes, methodologies, datasets, and key findings (not just one isolated summary per paper). Include in-text citations.
+Organize by clear sub-themes using ### subheadings (e.g., Methodology & Approach, Datasets & Benchmarks, Key Findings). Compare papers side by side in short, readable paragraphs with **bold key findings/terms** and in-text citations—never write one giant wall of text.
 
 ## Research Gaps
-Identify open gaps, limitations, and unresolved questions directly supported by the provided papers.
+List 3–5 concrete open gaps, limitations, and unresolved questions as concise bullet points (`- `) directly supported by the provided papers.
 
 ## Conclusion
-Summarize the overall takeaway from these papers and what future work is suggested by them.
+Summarize the overall takeaway and suggested future directions in 1–2 short, clear paragraphs.
 
 ## References
-List ONLY the ${papers.length} provided papers formatted cleanly in ${citationStyle.toUpperCase()} style.
+List ONLY the ${papers.length} provided papers cleanly in ${citationStyle.toUpperCase()} style, one per line.
 
 PAPERS:
 ${formatPapersForPrompt(papers)}

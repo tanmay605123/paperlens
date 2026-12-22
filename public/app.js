@@ -63,9 +63,12 @@
     globalAlert: document.getElementById("globalAlert"),
     globalAlertMessage: document.getElementById("globalAlertMessage"),
     globalAlertClose: document.getElementById("globalAlertClose"),
-    loadingBanner: document.getElementById("loadingBanner"),
+    loadingOverlay: document.getElementById("loadingOverlay"),
     loadingTitle: document.getElementById("loadingTitle"),
     loadingSubtitle: document.getElementById("loadingSubtitle"),
+    siteHeader: document.querySelector(".site-header"),
+    mainContent: document.getElementById("main"),
+    siteFooter: document.querySelector(".site-footer"),
     saveStatusBar: document.getElementById("saveStatusBar"),
     saveStatusText: document.getElementById("saveStatusText"),
     retrySaveBtn: document.getElementById("retrySaveBtn"),
@@ -97,6 +100,20 @@
     downloadCompareTxtBtn: document.getElementById("downloadCompareTxtBtn"),
     comparisonHead: document.getElementById("comparisonHead"),
     comparisonBody: document.getElementById("comparisonBody"),
+    comparisonTableCard: document.getElementById("comparisonTableCard"),
+    comparisonCardsView: document.getElementById("comparisonCardsView"),
+    viewTableBtn: document.getElementById("viewTableBtn"),
+    viewCardsBtn: document.getElementById("viewCardsBtn"),
+    executiveSummaryCard: document.getElementById("executiveSummaryCard"),
+    executiveSummaryText: document.getElementById("executiveSummaryText"),
+    structuredInsightsGrid: document.getElementById("structuredInsightsGrid"),
+    similaritiesList: document.getElementById("similaritiesList"),
+    differencesList: document.getElementById("differencesList"),
+    legacySummaryGrid: document.getElementById("legacySummaryGrid"),
+    researchGapsCard: document.getElementById("researchGapsCard"),
+    researchGapsList: document.getElementById("researchGapsList"),
+    bestForCard: document.getElementById("bestForCard"),
+    bestForGrid: document.getElementById("bestForGrid"),
     similaritiesText: document.getElementById("similaritiesText"),
     researchGapText: document.getElementById("researchGapText"),
     goToReviewBtn: document.getElementById("goToReviewBtn"),
@@ -172,9 +189,27 @@
 
   function setLoading(isLoading, title = "Working...", subtitle = "Please wait a moment.") {
     state.busy = isLoading;
-    el.loadingBanner.hidden = !isLoading;
+    if (el.loadingOverlay) {
+      el.loadingOverlay.hidden = !isLoading;
+      if (isLoading) {
+        el.loadingOverlay.focus();
+      }
+    }
     el.loadingTitle.textContent = title;
     el.loadingSubtitle.textContent = subtitle;
+
+    // Lock scrolling AND block mouse, touch, and keyboard interaction with the page underneath
+    document.body.classList.toggle("is-loading", isLoading);
+    [el.siteHeader, el.mainContent, el.siteFooter].forEach((node) => {
+      if (!node) return;
+      if (isLoading) {
+        node.setAttribute("inert", "");
+        node.setAttribute("aria-hidden", "true");
+      } else {
+        node.removeAttribute("inert");
+        node.removeAttribute("aria-hidden");
+      }
+    });
 
     el.compareBtn.disabled = isLoading || state.papers.length < MIN_PAPERS;
     el.regenerateCompareBtn.disabled = isLoading;
@@ -182,6 +217,14 @@
     el.regenerateReviewBtn.disabled = isLoading;
     el.addPastedBtn.disabled = isLoading;
   }
+
+  // Prevent accidental keyboard navigation out of the loading screen
+  document.addEventListener("keydown", (e) => {
+    if (state.busy && (e.key === "Tab" || e.key === "Enter" || e.key === " " || e.key === "Escape")) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+  }, true);
 
   // ========================================================================
   // Step Navigation
@@ -1053,10 +1096,80 @@
     }
   }
 
+  function setComparisonView(mode) {
+    const isCards = mode === "cards";
+    if (el.comparisonTableCard) el.comparisonTableCard.hidden = isCards;
+    if (el.comparisonCardsView) el.comparisonCardsView.hidden = !isCards;
+    if (el.viewTableBtn) {
+      el.viewTableBtn.classList.toggle("is-active", !isCards);
+      el.viewTableBtn.setAttribute("aria-pressed", String(!isCards));
+    }
+    if (el.viewCardsBtn) {
+      el.viewCardsBtn.classList.toggle("is-active", isCards);
+      el.viewCardsBtn.setAttribute("aria-pressed", String(isCards));
+    }
+  }
+
+  if (el.viewTableBtn) el.viewTableBtn.addEventListener("click", () => setComparisonView("table"));
+  if (el.viewCardsBtn) el.viewCardsBtn.addEventListener("click", () => setComparisonView("cards"));
+
+  function appendFormattedCell(parent, rawValue) {
+    const val = String(rawValue || "Not mentioned").trim() || "Not mentioned";
+    if (/^not mentioned\.?$/i.test(val)) {
+      const pill = document.createElement("span");
+      pill.className = "missing-pill";
+      pill.textContent = "Not mentioned";
+      parent.appendChild(pill);
+      return true;
+    }
+
+    const lines = val
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+
+    const hasBullets = lines.some((l) => /^[-*•]\s+/.test(l));
+    if (hasBullets || lines.length > 1) {
+      const list = document.createElement("ul");
+      list.className = "cell-list";
+      lines.forEach((line) => {
+        const li = document.createElement("li");
+        appendInlineFormatted(li, line.replace(/^[-*•]\s+/, ""));
+        list.appendChild(li);
+      });
+      parent.appendChild(list);
+      return false;
+    }
+
+    const p = document.createElement("p");
+    p.className = "cell-text";
+    appendInlineFormatted(p, val);
+    parent.appendChild(p);
+    return false;
+  }
+
+  function renderBulletList(listEl, items) {
+    listEl.textContent = "";
+    items.forEach((text) => {
+      const li = document.createElement("li");
+      appendInlineFormatted(li, String(text));
+      listEl.appendChild(li);
+    });
+  }
+
   function renderComparison(comparison) {
     const papers = Array.isArray(comparison?.papers) ? comparison.papers : [];
 
-    // Table header
+    // Executive Summary
+    const execSum = String(comparison?.executiveSummary || "").trim();
+    if (execSum) {
+      el.executiveSummaryText.textContent = execSum;
+      el.executiveSummaryCard.hidden = false;
+    } else {
+      el.executiveSummaryCard.hidden = true;
+    }
+
+    // Table header (includes label + short title so columns stay identifiable)
     el.comparisonHead.textContent = "";
     const headRow = document.createElement("tr");
     const cornerTh = document.createElement("th");
@@ -1068,12 +1181,23 @@
     papers.forEach((paper, idx) => {
       const th = document.createElement("th");
       th.scope = "col";
-      th.textContent = paper.label || `Paper ${idx + 1}`;
+      const labelSpan = document.createElement("span");
+      labelSpan.className = "th-paper-label";
+      labelSpan.textContent = paper.label || `Paper ${idx + 1}`;
+      th.appendChild(labelSpan);
+
+      const pTitle = String(paper?.title || "").trim();
+      if (pTitle && !/^not mentioned\.?$/i.test(pTitle)) {
+        const titleSpan = document.createElement("span");
+        titleSpan.className = "th-paper-title";
+        titleSpan.textContent = pTitle.length > 68 ? `${pTitle.slice(0, 68)}…` : pTitle;
+        th.appendChild(titleSpan);
+      }
       headRow.appendChild(th);
     });
     el.comparisonHead.appendChild(headRow);
 
-    // Table body (exact 9 rows)
+    // Table body (9 crisp formatted rows)
     el.comparisonBody.textContent = "";
     COMPARISON_ROWS.forEach(([rowLabel, key]) => {
       const tr = document.createElement("tr");
@@ -1085,40 +1209,147 @@
 
       papers.forEach((paper) => {
         const td = document.createElement("td");
-        const val = String(paper?.[key] || "Not mentioned").trim();
-        td.textContent = val;
-        if (/^not mentioned\.?$/i.test(val)) {
-          td.classList.add("is-missing");
-        }
+        const isMissing = appendFormattedCell(td, paper?.[key]);
+        if (isMissing) td.classList.add("is-missing");
         tr.appendChild(td);
       });
 
       el.comparisonBody.appendChild(tr);
     });
 
-    el.similaritiesText.textContent = String(comparison?.similaritiesAndDifferences || "Not mentioned");
-    el.researchGapText.textContent = String(comparison?.researchGap || "Not mentioned");
+    // Cards view (clean paper-by-paper reading mode)
+    el.comparisonCardsView.textContent = "";
+    papers.forEach((paper, idx) => {
+      const card = document.createElement("article");
+      card.className = "card paper-compare-card";
+
+      const head = document.createElement("div");
+      head.className = "paper-compare-head";
+      const badge = document.createElement("span");
+      badge.className = "meta-pill";
+      badge.textContent = paper.label || `Paper ${idx + 1}`;
+      const h3 = document.createElement("h3");
+      h3.textContent = paper.title && !/^not mentioned\.?$/i.test(paper.title)
+        ? paper.title
+        : paper.label || `Paper ${idx + 1}`;
+      const authors = document.createElement("p");
+      authors.className = "muted small-text";
+      authors.textContent = paper.authorsAndYear || "Not mentioned";
+      head.append(badge, h3, authors);
+      card.appendChild(head);
+
+      const grid = document.createElement("dl");
+      grid.className = "paper-compare-dl";
+      COMPARISON_ROWS.slice(2).forEach(([rowLabel, key]) => {
+        const wrap = document.createElement("div");
+        wrap.className = "paper-compare-field";
+        const dt = document.createElement("dt");
+        dt.textContent = rowLabel;
+        const dd = document.createElement("dd");
+        appendFormattedCell(dd, paper?.[key]);
+        wrap.append(dt, dd);
+        grid.appendChild(wrap);
+      });
+      card.appendChild(grid);
+      el.comparisonCardsView.appendChild(card);
+    });
+
+    // Structured Insights (Key Similarities / Key Differences / Open Research Gaps / Best For)
+    const sims = Array.isArray(comparison?.similarities) ? comparison.similarities.filter(Boolean) : [];
+    const diffs = Array.isArray(comparison?.differences) ? comparison.differences.filter(Boolean) : [];
+    const gaps = Array.isArray(comparison?.researchGaps) ? comparison.researchGaps.filter(Boolean) : [];
+    const bestFor = Array.isArray(comparison?.bestFor) ? comparison.bestFor.filter((b) => b?.recommendation) : [];
+
+    if (sims.length > 0 || diffs.length > 0) {
+      el.structuredInsightsGrid.hidden = false;
+      el.legacySummaryGrid.hidden = true;
+      renderBulletList(el.similaritiesList, sims.length ? sims : ["Not mentioned"]);
+      renderBulletList(el.differencesList, diffs.length ? diffs : ["Not mentioned"]);
+    } else {
+      el.structuredInsightsGrid.hidden = true;
+      el.legacySummaryGrid.hidden = false;
+      el.similaritiesText.textContent = String(comparison?.similaritiesAndDifferences || "Not mentioned");
+      el.researchGapText.textContent = String(comparison?.researchGap || "Not mentioned");
+    }
+
+    if (gaps.length > 0) {
+      el.researchGapsCard.hidden = false;
+      renderBulletList(el.researchGapsList, gaps);
+    } else {
+      el.researchGapsCard.hidden = true;
+    }
+
+    if (bestFor.length > 0) {
+      el.bestForGrid.textContent = "";
+      bestFor.forEach((item) => {
+        const box = document.createElement("div");
+        box.className = "best-for-item";
+        const tag = document.createElement("span");
+        tag.className = "best-for-tag";
+        tag.textContent = item.label || "Paper";
+        const p = document.createElement("p");
+        p.textContent = item.recommendation;
+        box.append(tag, p);
+        el.bestForGrid.appendChild(box);
+      });
+      el.bestForCard.hidden = false;
+    } else {
+      el.bestForCard.hidden = true;
+    }
+
+    // Default to Cards on narrow mobile screens for instant readability, Table on desktop
+    setComparisonView(window.innerWidth < 700 ? "cards" : "table");
   }
 
   function formatComparisonAsPlainText(comparison) {
     const papers = Array.isArray(comparison?.papers) ? comparison.papers : [];
     const lines = ["PAPERLENS — RESEARCH PAPER COMPARISON", "=".repeat(42), ""];
 
+    if (comparison?.executiveSummary) {
+      lines.push("QUICK TAKEAWAY", "-".repeat(20), comparison.executiveSummary, "");
+    }
+
     papers.forEach((p, idx) => {
       lines.push(`[${p.label || `Paper ${idx + 1}`}]`);
       COMPARISON_ROWS.forEach(([label, key]) => {
-        lines.push(`  ${label}: ${p?.[key] || "Not mentioned"}`);
+        lines.push(`  ${label}:`);
+        String(p?.[key] || "Not mentioned")
+          .split(/\r?\n/)
+          .filter(Boolean)
+          .forEach((ln) => lines.push(`    ${ln.trim()}`));
       });
       lines.push("");
     });
 
-    lines.push("SIMILARITIES AND DIFFERENCES");
-    lines.push("-".repeat(30));
-    lines.push(comparison?.similaritiesAndDifferences || "Not mentioned");
-    lines.push("");
-    lines.push("RESEARCH GAP");
-    lines.push("-".repeat(30));
-    lines.push(comparison?.researchGap || "Not mentioned");
+    if (Array.isArray(comparison?.similarities) && comparison.similarities.length > 0) {
+      lines.push("KEY SIMILARITIES", "-".repeat(20));
+      comparison.similarities.forEach((s) => lines.push(`- ${s}`));
+      lines.push("");
+    }
+    if (Array.isArray(comparison?.differences) && comparison.differences.length > 0) {
+      lines.push("KEY DIFFERENCES", "-".repeat(20));
+      comparison.differences.forEach((d) => lines.push(`- ${d}`));
+      lines.push("");
+    }
+    if (!(comparison?.similarities?.length || comparison?.differences?.length)) {
+      lines.push("SIMILARITIES AND DIFFERENCES", "-".repeat(30));
+      lines.push(comparison?.similaritiesAndDifferences || "Not mentioned", "");
+    }
+
+    if (Array.isArray(comparison?.researchGaps) && comparison.researchGaps.length > 0) {
+      lines.push("OPEN RESEARCH GAPS", "-".repeat(20));
+      comparison.researchGaps.forEach((g) => lines.push(`- ${g}`));
+      lines.push("");
+    } else {
+      lines.push("RESEARCH GAP", "-".repeat(30));
+      lines.push(comparison?.researchGap || "Not mentioned", "");
+    }
+
+    if (Array.isArray(comparison?.bestFor) && comparison.bestFor.length > 0) {
+      lines.push("WHICH PAPER FITS BEST?", "-".repeat(24));
+      comparison.bestFor.forEach((b) => lines.push(`- ${b.label}: ${b.recommendation}`));
+    }
+
     return lines.join("\n");
   }
 
@@ -1387,7 +1618,9 @@
   }
 
   async function exportDocx(payload, filename) {
+    if (state.busy) return;
     clearError();
+    setLoading(true, "Preparing Word document...", `Building ${filename} for download.`);
     try {
       const response = await authedFetch("/api/export-docx", {
         method: "POST",
@@ -1404,6 +1637,8 @@
       showToast(`Downloaded ${filename}`);
     } catch (err) {
       showError(err.message || "Could not download .docx file. Try downloading as .txt instead.");
+    } finally {
+      setLoading(false);
     }
   }
 
