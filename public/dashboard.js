@@ -89,6 +89,7 @@
     modalDocxBtn: document.getElementById("modalDocxBtn"),
     modalTxtBtn: document.getElementById("modalTxtBtn"),
     modalReviewDocxBtn: document.getElementById("modalReviewDocxBtn"),
+    modalReviewPdfBtn: document.getElementById("modalReviewPdfBtn"),
     modalReviewTxtBtn: document.getElementById("modalReviewTxtBtn"),
 
     renameModal: document.getElementById("renameModal"),
@@ -519,6 +520,7 @@
     el.viewModalMeta.textContent = `${formatDate(item.created_at)}${names ? `  —  ${names}` : ""}`;
 
     el.modalReviewDocxBtn.hidden = !item.literature_review;
+    if (el.modalReviewPdfBtn) el.modalReviewPdfBtn.hidden = !item.literature_review;
     el.modalReviewTxtBtn.hidden = !item.literature_review;
 
     el.viewModalBody.textContent = "";
@@ -762,6 +764,26 @@
       showToast("Downloaded .txt file");
     }
   });
+  async function exportPdf(payload, filename) {
+    clearInlineAlert(el.dashAlert);
+    try {
+      const response = await Auth.authFetch("/api/export-pdf", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      if (!response.ok) {
+        const data = await response.json().catch(() => null);
+        throw new Error(data?.error || "Failed to generate PDF document.");
+      }
+      const blob = await response.blob();
+      downloadBlob(blob, filename);
+      showToast(`Downloaded ${filename}`);
+    } catch (err) {
+      showInlineAlert(el.dashAlert, err.message || "Could not export .pdf file.");
+    }
+  }
+
   el.modalReviewDocxBtn.addEventListener("click", () => {
     if (state.activeItem?.literature_review) {
       exportDocx(
@@ -777,6 +799,23 @@
       );
     }
   });
+  if (el.modalReviewPdfBtn) {
+    el.modalReviewPdfBtn.addEventListener("click", () => {
+      if (state.activeItem?.literature_review) {
+        exportPdf(
+          {
+            type: "review",
+            review: state.activeItem.literature_review,
+            meta: {
+              citationStyle: state.activeItem.citation_style || undefined,
+              paperCount: state.activeItem.paper_names?.length || undefined,
+            },
+          },
+          safeFilename(state.activeItem.title, "Review.pdf")
+        );
+      }
+    });
+  }
   el.modalReviewTxtBtn.addEventListener("click", () => {
     if (state.activeItem?.literature_review) {
       downloadBlob(

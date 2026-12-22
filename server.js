@@ -12,6 +12,7 @@ import { createClient } from "@supabase/supabase-js";
 import { verifyCredentials, createAdminClient, createContextClient } from "@supabase/server/core";
 import { GoogleGenAI } from "@google/genai";
 import { buildComparisonDocxBuffer, buildReviewDocxBuffer } from "./lib/docxBuilder.js";
+import { buildReviewPdfBuffer } from "./lib/pdfBuilder.js";
 
 dotenv.config();
 
@@ -1925,6 +1926,30 @@ app.post("/api/export-docx", async (req, res) => {
   } catch (error) {
     console.error("Error generating .docx:", error);
     return res.status(500).json({ error: "Failed to generate the Word document. Please try downloading as .txt." });
+  }
+});
+
+// Export literature review as .pdf
+app.post("/api/export-pdf", async (req, res) => {
+  try {
+    const reviewText = String(req.body?.review || "").trim();
+    if (!reviewText) {
+      return res.status(400).json({ error: "No literature review text available to export." });
+    }
+
+    const buffer = await buildReviewPdfBuffer({
+      reviewText,
+      meta: req.body?.meta || {},
+    });
+
+    res.setHeader("Content-Type", "application/pdf");
+    res.setHeader("Content-Disposition", 'attachment; filename="PaperLens-Literature-Review.pdf"');
+    return res.send(buffer);
+  } catch (error) {
+    console.error("Error generating .pdf:", error);
+    return res.status(500).json({
+      error: "Failed to generate the PDF document. Please try downloading as .docx or .txt.",
+    });
   }
 });
 

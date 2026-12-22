@@ -128,6 +128,7 @@
     regenerateReviewBtn: document.getElementById("regenerateReviewBtn"),
     copyReviewBtn: document.getElementById("copyReviewBtn"),
     downloadReviewDocxBtn: document.getElementById("downloadReviewDocxBtn"),
+    downloadReviewPdfBtn: document.getElementById("downloadReviewPdfBtn"),
     downloadReviewTxtBtn: document.getElementById("downloadReviewTxtBtn"),
 
     toast: document.getElementById("toast"),
@@ -1580,6 +1581,16 @@
     );
   });
 
+  if (el.downloadReviewPdfBtn) {
+    el.downloadReviewPdfBtn.addEventListener("click", async () => {
+      if (!state.reviewText) return;
+      await exportPdf(
+        { type: "review", review: state.reviewText, meta: state.reviewMeta },
+        "PaperLens-Literature-Review.pdf"
+      );
+    });
+  }
+
   // ========================================================================
   // Shared Helpers (Copy, Download, DOCX Export, Fetch)
   // ========================================================================
@@ -1615,6 +1626,31 @@
     a.click();
     a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  async function exportPdf(payload, filename) {
+    if (state.busy) return;
+    clearError();
+    setLoading(true, "Preparing PDF document...", `Building ${filename} for download.`);
+    try {
+      const response = await authedFetch("/api/export-pdf", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+
+      if (!response.ok) {
+        throw new Error(await readApiError(response, "Failed to generate PDF document."));
+      }
+
+      const blob = await response.blob();
+      downloadBlob(blob, filename);
+      showToast(`Downloaded ${filename}`);
+    } catch (err) {
+      showError(err.message || "Could not download .pdf file. Try downloading as .docx or .txt instead.");
+    } finally {
+      setLoading(false);
+    }
   }
 
   async function exportDocx(payload, filename) {
