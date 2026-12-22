@@ -1832,7 +1832,7 @@ Write 2 crisp paragraphs introducing the shared topic and scope of the ${papers.
 Organize by clear sub-themes using ### subheadings (e.g., Methodology & Approach, Datasets & Benchmarks, Key Findings). Compare papers side by side in short, readable paragraphs with **bold key findings/terms** and in-text citations—never write one giant wall of text.
 
 ## Research Gaps
-List 3–5 concrete open gaps, limitations, and unresolved questions as concise bullet points (`- `) directly supported by the provided papers.
+List 3–5 concrete open gaps, limitations, and unresolved questions as concise bullet points ("- ") directly supported by the provided papers.
 
 ## Conclusion
 Summarize the overall takeaway and suggested future directions in 1–2 short, clear paragraphs.
